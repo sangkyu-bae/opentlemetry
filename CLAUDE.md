@@ -3,8 +3,8 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: order/inventory 서비스 + HTTP·JPA 경로 + 관측 인프라 구현, 실험 001(계측 모드 비교) 완료.
-> notification-service(Kafka/@Async/가상 스레드/@Scheduled)는 아직 없다. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
+> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파) 완료.
+> @Async/가상 스레드/@Scheduled 경로는 아직 없다. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -32,7 +32,7 @@ flowchart LR
     order -->|JPA| pg[(PostgreSQL)]
     inventory -->|JPA| pg
     order -->|Kafka: order-created| kafka[(Kafka)]
-    kafka --> notification["notification-service :8093 (예정)"]
+    kafka --> notification["notification-service :8093"]
     notification -->|"@Async / @Scheduled / 가상 스레드"| notification
 
     order & inventory & notification -->|OTLP gRPC 4317 / HTTP 4318| collector[OTel Collector]
@@ -53,7 +53,7 @@ opentelmetry/
 ├── common/                       # /debug/otel 진단 엔드포인트, agent 모드용 OpenTelemetry 빈
 ├── order-service/                # 진입점: HTTP → inventory 호출, DB 저장, Kafka 발행
 ├── inventory-service/            # 재고 조회/차감 HTTP API, DB
-├── notification-service/         # (예정) Kafka 소비, @Async/@Scheduled/가상 스레드 경계 실험
+├── notification-service/         # Kafka 소비 (order-placed). @Async/@Scheduled/가상 스레드 경계 실험 예정
 ├── infra/
 │   ├── docker-compose.yml
 │   ├── otel-collector/config.yaml
@@ -107,7 +107,7 @@ Spring 프로파일은 모드 이름과 같게 활성화된다 (`spring.profiles
 | 경로 | 확인 포인트 |
 |---|---|
 | 동기 HTTP | ✅ `RestClient`는 Spring이 주입한 `RestClient.Builder`로 만들어야 한다. micrometer 모드에서 `RestClient.create()`를 쓰면 trace가 둘로 끊긴다. agent 모드에서는 JDK HttpClient 자체가 계측되므로 둘 다 전파된다 |
-| Kafka | producer → consumer가 같은 trace로 이어지는지 / 별도 trace + span link인지. micrometer 모드에서는 `spring.kafka.template.observation-enabled=true`, `spring.kafka.listener.observation-enabled=true` 필요 |
+| Kafka | ✅ 전파 수단은 레코드 헤더의 `traceparent`다. **micrometer 모드는 기본으로 끊긴다.** `spring.kafka.template.observation-enabled=true`와 `spring.kafka.listener.observation-enabled=true`를 둘 다 켜야 CONSUMER가 PRODUCER의 자식이 된다. agent 모드는 설정 없이 이어진다. span 이름이 모드마다 다르다(`send`/`receive` vs `publish`/`process`) (실험 002) |
 | DB (JPA/JDBC) | ✅ agent 모드는 spring-data → hibernate → jdbc 계층의 span이 의미 있는 이름(`SELECT otel.product`)으로 자동 생성된다. micrometer 모드는 기본으로 0개이고, `datasource-micrometer`를 넣으면 `query`/`connection` 같은 일반 이름으로 생성된다 |
 | `@Async` | `TaskExecutor`에 `ContextPropagatingTaskDecorator`가 없으면 micrometer 모드에서 context 유실 |
 | 가상 스레드 | `spring.threads.virtual.enabled=true` 상태에서 context 전파 여부 |
@@ -140,13 +140,15 @@ curl localhost:8091/debug/otel     # OpenTelemetry 빈/Global/Agent 부착 여�
 
 # 모드별 비교 실험 (jar 기반, 결과는 build/experiments/)
 ./gradlew bootJar -PotelMode=micrometer && ./gradlew bootJar -PotelMode=agent && ./gradlew downloadAgent
-python -I scripts/experiment.py micrometer agent
+python -I scripts/experiment.py micrometer agent                       # 001: HTTP/JPA
+python -I scripts/experiment.py micrometer micrometer-kafka-obs agent --tag 002 --scenarios "client=builder&manual=observation"   # 002: Kafka
 ```
 
 - Grafana: http://localhost:3000 (Explore → Tempo에서 traceId 검색)
 - Collector 디버깅: `infra/otel-collector/data/*.jsonl`(file exporter 원본)이나 `debug` exporter 로그로 확인한다.
 - Collector 0.16x 기준 이름: `otlp_grpc`/`otlp_http` exporter를 쓴다(`otlp`/`otlphttp`는 deprecated). batch processor도 deprecated라 쓰지 않는다.
 - Windows: PATH에 `java`가 없다. Gradle은 `JAVA_HOME`을 Gradle이 받아 둔 JDK 21(`~/.gradle/jdks/eclipse_adoptium-21-*`)로 지정하고 실행한다. 툴체인도 같은 JDK를 자동으로 찾는다.
+- 실험 하네스는 서비스를 `/actuator/shutdown`으로 정상 종료한다. 강제 종료하면 Kafka consumer가 group을 떠나지 못해, 다음 실행이 45초 동안 파티션을 받지 못한다. 서비스를 직접 띄웠다면 Ctrl+C로 끈다.
 - 로컬 8081 포트는 다른 프로세스가 쓰고 있어서 서비스 포트를 8091/8092/8093으로 정했다.
 
 ### 공통 설정 기준 (micrometer 모드)
