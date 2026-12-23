@@ -8,6 +8,11 @@
   python scripts/experiment.py micrometer agent both micrometer-jdbc                 # 실험 001
   python scripts/experiment.py micrometer micrometer-kafka-obs agent --tag 002 \
       --scenarios "client=builder&manual=observation"                             # 실험 002
+  python scripts/experiment.py micrometer micrometer-ctx micrometer-vt micrometer-vt-ctx agent agent-vt \
+      --tag 003 --scenarios /async-probe?kind=spring-async /async-probe?kind=virtual-thread \
+      /async-probe?kind=vt-executor /async-probe?kind=completable-future          # 실험 003
+
+시나리오가 "/" 로 시작하면 order-service 의 해당 경로로 POST 하고, 아니면 POST /orders?<시나리오> 로 보낸다.
 
 각 모드마다 inventory/order 서비스를 jar 로 띄우고, 시나리오(builder / raw RestClient)별로
 POST /orders 1건을 보낸 뒤 Collector file exporter(infra/otel-collector/data/traces.jsonl)에
@@ -33,12 +38,18 @@ AGENT = ROOT / "infra/agent/opentelemetry-javaagent.jar"
 OUT = ROOT / "build/experiments"
 SERVICES = {"inventory-service": 8092, "order-service": 8091, "notification-service": 8093}
 KAFKA_OBS = ["-Dspring.kafka.template.observation-enabled=true", "-Dspring.kafka.listener.observation-enabled=true"]
+VT = "-Dspring.threads.virtual.enabled=true"
+CTX = "-Dapp.async.context-propagation=true"
 # 모드 이름 → (jar 접미사, Spring 프로파일/Agent 여부 기준, 추가 JVM 옵션)
 MODES = {
     "micrometer": ("micrometer", "micrometer", []),
     "micrometer-jdbc": ("micrometer-jdbc", "micrometer", []),
     "micrometer-kafka-obs": ("micrometer", "micrometer", KAFKA_OBS),
+    "micrometer-ctx": ("micrometer", "micrometer", [CTX]),
+    "micrometer-vt": ("micrometer", "micrometer", [VT]),
+    "micrometer-vt-ctx": ("micrometer", "micrometer", [VT, CTX]),
     "agent": ("agent", "agent", []),
+    "agent-vt": ("agent", "agent", [VT]),
     "both": ("both", "both", []),
 }
 KIND = {0: "UNSPECIFIED", 1: "INTERNAL", 2: "SERVER", 3: "CLIENT", 4: "PRODUCER", 5: "CONSUMER"}
@@ -223,6 +234,14 @@ def analyze(spans: list[dict]) -> dict:
         "services_in_order_trace": sorted({s["service"] for t in traces.values()
                                            if any(x in order_server for x in t) for s in t}),
         "kafka": kafka_summary(spans, traces, order_server, parent_of),
+        "async": [{
+            "kind": s["attributes"].get("app.async.kind"),
+            "thread": s["attributes"].get("app.thread.name"),
+            "virtual": s["attributes"].get("app.thread.virtual"),
+            "parent": parent_of(s),
+            "in_server_trace": s["traceId"] in {o["traceId"] for o in order_server},
+            "inherited_trace_id_valid": s["attributes"].get("app.inherited.trace_id", "0").strip("0") != "",
+        } for s in spans if s["name"] == "async.work"],
         "sources": sorted({s["source"] for s in spans}),
     }
 
@@ -274,7 +293,8 @@ def run_mode(mode: str, java: str, scenarios: list[str], tag: str) -> dict:
         time.sleep(FLUSH_WAIT_SEC)  # 기동 시점 span(seed 쿼리, health 체크) 을 분석 범위 밖으로 밀어낸다
         for scenario in scenarios:
             t_off, l_off = size(TRACES), size(LOGS)
-            status, body = http("POST", f"http://localhost:8091/orders?{scenario}", {"productId": 1, "quantity": 1})
+            path = scenario if scenario.startswith("/") else f"/orders?{scenario}"
+            status, body = http("POST", f"http://localhost:8091{path}", {"productId": 1, "quantity": 1})
             time.sleep(FLUSH_WAIT_SEC)
             spans = flatten_spans(read_new(TRACES, t_off))
             summary = analyze(spans)
@@ -292,7 +312,7 @@ def run_mode(mode: str, java: str, scenarios: list[str], tag: str) -> dict:
     finally:
         stop(procs)
     result["app_log_lines"] = (log_lines(log_dir, mode, "order placed") + log_lines(log_dir, mode, "reserve productId")
-                               + log_lines(log_dir, mode, "order event received"))
+                               + log_lines(log_dir, mode, "order event received") + log_lines(log_dir, mode, "async work"))
     print("\n--- 애플리케이션 로그 (traceId/spanId 상관관계 확인)")
     print("\n".join(result["app_log_lines"]))
     (OUT / f"{tag + '-' if tag else ''}{mode}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
