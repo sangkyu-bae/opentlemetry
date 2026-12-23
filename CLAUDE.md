@@ -3,7 +3,7 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
+> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled), 005(노이즈 줄이기) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -112,6 +112,11 @@ Spring 프로파일은 모드 이름과 같게 활성화된다 (`spring.profiles
 | 가상 스레드 | ✅ 가상 스레드 여부는 결과를 바꾸지 않는다. decorator 유무(micrometer)와 실행기 종류가 결정한다. `Thread.ofVirtual().start()`는 **agent도 전파하지 않는다**. Spring 밖 실행기(`Executors.new*`, executor를 생략한 `CompletableFuture.runAsync`)는 micrometer 모드에서 끊긴다. 비동기 실행은 주입받은 `TaskExecutor`로만 한다 (실험 003) |
 | `@Scheduled` | ✅ 두 모드 모두 설정 없이 실행마다 새 root trace(INTERNAL)를 만든다. 스레드를 재사용해도 context가 남지 않는다. span 이름이 모드마다 다르다(`task stock-sync-job.sync-stock` vs `StockSyncJob.syncStock`). 주기가 짧으면 trace 양이 많아진다 (실험 004). 스케줄 작업은 `app.scheduled.enabled=true`일 때만 켜진다 |
 | Baggage | `management.tracing.baggage.remote-fields`, MDC 연동(`correlation-fields`)으로 로그에 값이 실리는지 |
+
+노이즈 처리 ✅ (실험 005):
+- health check나 주기 작업처럼 노이즈가 되는 trace는 **Collector `tail_sampling` drop 정책으로 trace 통째로** 거른다 (`infra/otel-collector/config-noise.yaml`). 두 모드 모두에서 업무 trace와 메트릭을 건드리지 않았다.
+- root 계측만 끄면 안 된다. micrometer의 `observations.enable`이나 agent의 `spring-scheduling.enabled=false`를 쓰면 하위 span이 고아 root로 흩어진다. micrometer는 메트릭까지 같이 사라진다.
+- micrometer 모드에서 이름 기반 Sampler는 쓸 수 없다. Observation span은 이름과 attribute 없이 시작되기 때문이다.
 
 로그 상관관계 ✅: micrometer 모드는 Boot 기본 correlation 패턴으로 콘솔에 `[traceId-spanId]`가 찍힌다. OTLP 로그 export는 하지 않는다.
 agent 모드는 콘솔에 traceId가 **찍히지 않는다**. 대신 Agent가 로그를 OTLP로 내보내고, 각 레코드에 traceId가 들어 있어 Loki에서 trace와 연결된다. Agent가 쓰는 MDC 키는 `trace_id`/`span_id`다(미검증).

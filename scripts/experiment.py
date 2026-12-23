@@ -15,6 +15,10 @@
   python scripts/experiment.py micrometer micrometer-vt agent agent-vt --tag 004 \
       --jvm-arg=-Dapp.scheduled.enabled=true --scenarios wait:7                    # 실험 004
 
+  python scripts/experiment.py micrometer micrometer-noise-obs micrometer-noise-sampler agent agent-noise-disable \
+      --tag 005 --jvm-arg=-Dapp.scheduled.enabled=true --scenarios mixed:12              # 실험 005
+
+시나리오가 "mixed:<초>" 면 1초마다 3개 서비스 /actuator/health 를 호출하고 중간에 POST /orders 를 1건 보낸다.
 시나리오가 "wait:<초>" 면 요청 없이 그 시간만큼 기다린다 (스케줄 작업 관측용).
 시나리오가 "/" 로 시작하면 order-service 의 해당 경로로 POST 하고, 아니면 POST /orders?<시나리오> 로 보낸다.
 
@@ -38,6 +42,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TRACES = ROOT / "infra/otel-collector/data/traces.jsonl"
 LOGS = ROOT / "infra/otel-collector/data/logs.jsonl"
+METRICS = ROOT / "infra/otel-collector/data/metrics.jsonl"
 AGENT = ROOT / "infra/agent/opentelemetry-javaagent.jar"
 OUT = ROOT / "build/experiments"
 SERVICES = {"inventory-service": 8092, "order-service": 8091, "notification-service": 8093}
@@ -52,7 +57,11 @@ MODES = {
     "micrometer-ctx": ("micrometer", "micrometer", [CTX]),
     "micrometer-vt": ("micrometer", "micrometer", [VT]),
     "micrometer-vt-ctx": ("micrometer", "micrometer", [VT, CTX]),
+    "micrometer-noise-obs": ("micrometer", "micrometer", [
+        "-Dapp.noise.exclude-actuator=true", "-Dmanagement.observations.enable.tasks.scheduled.execution=false"]),
+    "micrometer-noise-sampler": ("micrometer", "micrometer", ["-Dapp.noise.sampler=true"]),
     "agent": ("agent", "agent", []),
+    "agent-noise-disable": ("agent", "agent", ["-Dotel.instrumentation.spring-scheduling.enabled=false"]),
     "agent-vt": ("agent", "agent", [VT]),
     "both": ("both", "both", []),
 }
@@ -241,6 +250,7 @@ def analyze(spans: list[dict]) -> dict:
                                            if any(x in order_server for x in t) for s in t}),
         "kafka": kafka_summary(spans, traces, order_server, parent_of),
         "scheduled": scheduled_summary(traces),
+        "noise": noise_summary(traces),
         "async": [{
             "kind": s["attributes"].get("app.async.kind"),
             "thread": s["attributes"].get("app.thread.name"),
@@ -251,6 +261,60 @@ def analyze(spans: list[dict]) -> dict:
         } for s in spans if s["name"] == "async.work"],
         "sources": sorted({s["source"] for s in spans}),
     }
+
+
+def run_mixed(seconds: int) -> tuple[int, str]:
+    """probe 처럼 1초마다 health 를 호출하고, 중간에 업무 요청 1건."""
+    status, body = 0, ""
+    for i in range(seconds):
+        for port in SERVICES.values():
+            http("GET", f"http://localhost:{port}/actuator/health")
+        if i == seconds // 2:
+            status, body = http("POST", "http://localhost:8091/orders?client=builder&manual=observation",
+                                {"productId": 1, "quantity": 1})
+        time.sleep(1)
+    return status, body
+
+
+def noise_summary(traces: dict) -> dict:
+    """trace 를 root 기준으로 health / scheduled / business / other 로 분류해 센다."""
+    counts = {"health": 0, "scheduled": 0, "business": 0, "other": 0}
+    other_roots, business_reaches_inventory = set(), []
+    for t in traces.values():
+        ids = {s["spanId"] for s in t}
+        roots = [s for s in t if s["parentSpanId"] not in ids]
+        if any(s["service"] == "order-service" and s["kind"] == "SERVER" and "/orders" in s["name"] for s in t):
+            counts["business"] += 1
+            business_reaches_inventory.append(
+                any(s["service"] == "inventory-service" and s["kind"] == "SERVER" for s in t))
+        elif any(r["kind"] == "SERVER" and "/actuator" in r["name"] for r in roots):
+            counts["health"] += 1
+        elif any(r["name"].startswith(("task ", "StockSyncJob.")) for r in roots):
+            counts["scheduled"] += 1
+        else:
+            counts["other"] += 1
+            other_roots.update(f"{r['service']} {r['kind']} {r['name']}" for r in roots)
+    return {**counts, "business_reaches_inventory": business_reaches_inventory,
+            "other_roots": sorted(other_roots)[:10]}
+
+
+def metrics_summary(batches: list[dict]) -> dict:
+    """노이즈 설정이 메트릭까지 지우는지 확인: http server 메트릭의 경로 값과 scheduled 메트릭 존재 여부."""
+    out = defaultdict(lambda: {"http_server_paths": set(), "scheduled_metrics": set()})
+    for b in batches:
+        for rm in b.get("resourceMetrics", []):
+            svc = attrs(rm.get("resource", {}).get("attributes")).get("service.name")
+            for sm in rm.get("scopeMetrics", []):
+                for m in sm.get("metrics", []):
+                    name = m["name"]
+                    if "scheduled" in name:
+                        out[svc]["scheduled_metrics"].add(name)
+                    if name in ("http.server.requests", "http.server.request.duration"):
+                        for kind in ("sum", "gauge", "histogram", "exponentialHistogram", "summary"):
+                            for dp in m.get(kind, {}).get("dataPoints", []):
+                                a = attrs(dp.get("attributes"))
+                                out[svc]["http_server_paths"].add(str(a.get("uri") or a.get("http.route")))
+    return {svc: {k: sorted(v) for k, v in d.items()} for svc, d in out.items()}
 
 
 def scheduled_summary(traces: dict) -> dict:
@@ -325,8 +389,10 @@ def run_mode(mode: str, java: str, scenarios: list[str], tag: str, jvm_args: lis
     try:
         time.sleep(FLUSH_WAIT_SEC)  # 기동 시점 span(seed 쿼리, health 체크) 을 분석 범위 밖으로 밀어낸다
         for scenario in scenarios:
-            t_off, l_off = size(TRACES), size(LOGS)
-            if scenario.startswith("wait:"):
+            t_off, l_off, m_off = size(TRACES), size(LOGS), size(METRICS)
+            if scenario.startswith("mixed:"):
+                status, body = run_mixed(int(scenario.split(":", 1)[1]))
+            elif scenario.startswith("wait:"):
                 time.sleep(int(scenario.split(":", 1)[1]))
                 status, body = 0, "(no request)"
             else:
@@ -337,6 +403,7 @@ def run_mode(mode: str, java: str, scenarios: list[str], tag: str, jvm_args: lis
             summary = analyze(spans)
             summary["http"] = f"{status} {body}"
             summary["otlp_logs"] = otlp_log_records(read_new(LOGS, l_off))
+            summary["metrics"] = metrics_summary(read_new(METRICS, m_off))
             result["scenarios"][scenario] = {"summary": summary, "tree": render_tree(
                 [s for s in spans if not s["name"].startswith("diagnostics")])}
             print(f"\n--- scenario: {scenario} → {summary['http']}")
@@ -350,7 +417,8 @@ def run_mode(mode: str, java: str, scenarios: list[str], tag: str, jvm_args: lis
         stop(procs)
     result["app_log_lines"] = (log_lines(log_dir, mode, "order placed") + log_lines(log_dir, mode, "reserve productId")
                                + log_lines(log_dir, mode, "order event received") + log_lines(log_dir, mode, "async work")
-                               + log_lines(log_dir, mode, "scheduled tick"))
+                               + log_lines(log_dir, mode, "scheduled tick")
+                               + log_lines(log_dir, mode, "sampler saw root"))
     print("\n--- 애플리케이션 로그 (traceId/spanId 상관관계 확인)")
     print("\n".join(result["app_log_lines"]))
     (OUT / f"{tag + '-' if tag else ''}{mode}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -362,9 +430,12 @@ def main() -> None:
     parser.add_argument("modes", nargs="+", choices=list(MODES))
     parser.add_argument("--scenarios", nargs="+", default=list(SCENARIOS), help="POST /orders 쿼리스트링 목록")
     parser.add_argument("--tag", default="", help="결과 파일 접두사 (예: 002)")
+    parser.add_argument("--flush-wait", type=int, default=FLUSH_WAIT_SEC,
+                        help="요청 후 span 수집 대기(초). Collector tail_sampling 사용 시 decision_wait 만큼 늘린다")
     parser.add_argument("--jvm-arg", action="append", default=[], help="모든 서비스에 추가할 JVM 옵션 (--jvm-arg=-Dk=v)")
     parser.add_argument("--java", default=str(Path(os.environ["JAVA_HOME"]) / "bin/java") if "JAVA_HOME" in os.environ else "java")
     args = parser.parse_args()
+    globals()["FLUSH_WAIT_SEC"] = args.flush_wait
     for mode in args.modes:
         run_mode(mode, args.java, args.scenarios, args.tag, args.jvm_arg)
 
