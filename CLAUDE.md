@@ -3,8 +3,8 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파) 완료.
-> @Async/가상 스레드/@Scheduled 경로는 아직 없다. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
+> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드) 완료.
+> @Scheduled 경로는 아직 없다. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -109,8 +109,8 @@ Spring 프로파일은 모드 이름과 같게 활성화된다 (`spring.profiles
 | 동기 HTTP | ✅ `RestClient`는 Spring이 주입한 `RestClient.Builder`로 만들어야 한다. micrometer 모드에서 `RestClient.create()`를 쓰면 trace가 둘로 끊긴다. agent 모드에서는 JDK HttpClient 자체가 계측되므로 둘 다 전파된다 |
 | Kafka | ✅ 전파 수단은 레코드 헤더의 `traceparent`다. **micrometer 모드는 기본으로 끊긴다.** `spring.kafka.template.observation-enabled=true`와 `spring.kafka.listener.observation-enabled=true`를 둘 다 켜야 CONSUMER가 PRODUCER의 자식이 된다. agent 모드는 설정 없이 이어진다. span 이름이 모드마다 다르다(`send`/`receive` vs `publish`/`process`) (실험 002) |
 | DB (JPA/JDBC) | ✅ agent 모드는 spring-data → hibernate → jdbc 계층의 span이 의미 있는 이름(`SELECT otel.product`)으로 자동 생성된다. micrometer 모드는 기본으로 0개이고, `datasource-micrometer`를 넣으면 `query`/`connection` 같은 일반 이름으로 생성된다 |
-| `@Async` | `TaskExecutor`에 `ContextPropagatingTaskDecorator`가 없으면 micrometer 모드에서 context 유실 |
-| 가상 스레드 | `spring.threads.virtual.enabled=true` 상태에서 context 전파 여부 |
+| `@Async` | ✅ micrometer 모드는 `ContextPropagatingTaskDecorator` **빈을 등록해야** 전파된다. 빈이 하나면 Boot가 `applicationTaskExecutor`에 자동 적용한다. agent 모드는 설정 없이 전파된다 (실험 003) |
+| 가상 스레드 | ✅ 가상 스레드 여부는 결과를 바꾸지 않는다. decorator 유무(micrometer)와 실행기 종류가 결정한다. `Thread.ofVirtual().start()`는 **agent도 전파하지 않는다**. Spring 밖 실행기(`Executors.new*`, executor를 생략한 `CompletableFuture.runAsync`)는 micrometer 모드에서 끊긴다. 비동기 실행은 주입받은 `TaskExecutor`로만 한다 (실험 003) |
 | `@Scheduled` | 실행마다 새 root trace가 생성되는지 확인 |
 | Baggage | `management.tracing.baggage.remote-fields`, MDC 연동(`correlation-fields`)으로 로그에 값이 실리는지 |
 
@@ -183,6 +183,7 @@ agent 모드는 `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT` 등 **환경 
 
 - 계측 검증 테스트는 `opentelemetry-sdk-testing`의 `InMemorySpanExporter` / `OpenTelemetryExtension`으로 span을 수집해 **span 이름, parent-child 관계, attribute**를 assert한다.
 - 통합 테스트(Kafka, PostgreSQL)는 Testcontainers를 사용한다.
+- ✅ 비동기 경계의 전파는 traceId가 **같은지**로 검증한다. "로그나 span에 traceId가 있다"는 근거가 되지 못한다. context를 잃어도 새 root trace가 생겨서 MDC가 채워지기 때문이다 (실험 003).
 - "trace가 이어진다"는 같은 `traceId` + 올바른 `parentSpanId`로 검증한다. 로그 출력만으로 판단하지 않는다.
 
 ---
