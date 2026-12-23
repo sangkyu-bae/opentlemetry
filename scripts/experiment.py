@@ -12,6 +12,10 @@
       --tag 003 --scenarios /async-probe?kind=spring-async /async-probe?kind=virtual-thread \
       /async-probe?kind=vt-executor /async-probe?kind=completable-future          # 실험 003
 
+  python scripts/experiment.py micrometer micrometer-vt agent agent-vt --tag 004 \
+      --jvm-arg=-Dapp.scheduled.enabled=true --scenarios wait:7                    # 실험 004
+
+시나리오가 "wait:<초>" 면 요청 없이 그 시간만큼 기다린다 (스케줄 작업 관측용).
 시나리오가 "/" 로 시작하면 order-service 의 해당 경로로 POST 하고, 아니면 POST /orders?<시나리오> 로 보낸다.
 
 각 모드마다 inventory/order 서비스를 jar 로 띄우고, 시나리오(builder / raw RestClient)별로
@@ -125,7 +129,7 @@ def wait_healthy(port: int, timeout: int = 120) -> None:
     raise RuntimeError(f"service on :{port} not healthy within {timeout}s")
 
 
-def start(mode: str, java: str, log_dir: Path) -> list[subprocess.Popen]:
+def start(mode: str, java: str, log_dir: Path, jvm_args: list[str]) -> list[subprocess.Popen]:
     jar_suffix, base_mode, extra = MODES[mode]
     procs = []
     for svc in SERVICES:
@@ -142,7 +146,7 @@ def start(mode: str, java: str, log_dir: Path) -> list[subprocess.Popen]:
                 "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318",
                 "OTEL_METRIC_EXPORT_INTERVAL": "10000",
             })
-        cmd += [f"-Dspring.profiles.active={base_mode}", *extra, "-jar", str(jar)]
+        cmd += [f"-Dspring.profiles.active={base_mode}", *extra, *jvm_args, "-jar", str(jar)]
         log = (log_dir / f"{mode}-{svc}.log").open("w", encoding="utf-8")
         procs.append(subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=ROOT))
     for port in SERVICES.values():
@@ -234,6 +238,7 @@ def analyze(spans: list[dict]) -> dict:
         "services_in_order_trace": sorted({s["service"] for t in traces.values()
                                            if any(x in order_server for x in t) for s in t}),
         "kafka": kafka_summary(spans, traces, order_server, parent_of),
+        "scheduled": scheduled_summary(traces),
         "async": [{
             "kind": s["attributes"].get("app.async.kind"),
             "thread": s["attributes"].get("app.thread.name"),
@@ -243,6 +248,32 @@ def analyze(spans: list[dict]) -> dict:
             "inherited_trace_id_valid": s["attributes"].get("app.inherited.trace_id", "0").strip("0") != "",
         } for s in spans if s["name"] == "async.work"],
         "sources": sorted({s["source"] for s in spans}),
+    }
+
+
+def scheduled_summary(traces: dict) -> dict:
+    """요청 없이 order-service 에서 시작된(root 가 SERVER 가 아닌) trace = 스케줄 실행."""
+    runs = []
+    for trace_id, t in traces.items():
+        ids = {s["spanId"] for s in t}
+        roots = [s for s in t if s["parentSpanId"] not in ids]
+        root = next((r for r in roots if r["service"] == "order-service" and r["kind"] != "SERVER"), None)
+        if root is None:
+            continue
+        runs.append({
+            "trace": trace_id[:12],
+            "complete": root["parentSpanId"] == "",
+            "root": f"{root['kind']} {root['name']} <{root['source']} | {root['scope']}>",
+            "spans": len(t),
+            "reaches_inventory": any(s["service"] == "inventory-service" and s["kind"] == "SERVER" for s in t),
+            "db_spans": sum(1 for s in t if is_db(s)),
+        })
+    return {
+        "trace_count": len(runs),
+        "complete_traces": sum(r["complete"] for r in runs),
+        "root_names": sorted({r["root"] for r in runs}),
+        "all_reach_inventory": all(r["reaches_inventory"] for r in runs if r["complete"]) if runs else None,
+        "runs": runs,
     }
 
 
@@ -283,18 +314,22 @@ def otlp_log_records(batches: list[dict]) -> list[dict]:
     return recs
 
 
-def run_mode(mode: str, java: str, scenarios: list[str], tag: str) -> dict:
+def run_mode(mode: str, java: str, scenarios: list[str], tag: str, jvm_args: list[str]) -> dict:
     log_dir = OUT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     print(f"\n{'=' * 80}\nMODE: {mode}\n{'=' * 80}")
-    procs = start(mode, java, log_dir)
+    procs = start(mode, java, log_dir, jvm_args)
     result = {"mode": mode, "scenarios": {}}
     try:
         time.sleep(FLUSH_WAIT_SEC)  # 기동 시점 span(seed 쿼리, health 체크) 을 분석 범위 밖으로 밀어낸다
         for scenario in scenarios:
             t_off, l_off = size(TRACES), size(LOGS)
-            path = scenario if scenario.startswith("/") else f"/orders?{scenario}"
-            status, body = http("POST", f"http://localhost:8091{path}", {"productId": 1, "quantity": 1})
+            if scenario.startswith("wait:"):
+                time.sleep(int(scenario.split(":", 1)[1]))
+                status, body = 0, "(no request)"
+            else:
+                path = scenario if scenario.startswith("/") else f"/orders?{scenario}"
+                status, body = http("POST", f"http://localhost:8091{path}", {"productId": 1, "quantity": 1})
             time.sleep(FLUSH_WAIT_SEC)
             spans = flatten_spans(read_new(TRACES, t_off))
             summary = analyze(spans)
@@ -312,7 +347,8 @@ def run_mode(mode: str, java: str, scenarios: list[str], tag: str) -> dict:
     finally:
         stop(procs)
     result["app_log_lines"] = (log_lines(log_dir, mode, "order placed") + log_lines(log_dir, mode, "reserve productId")
-                               + log_lines(log_dir, mode, "order event received") + log_lines(log_dir, mode, "async work"))
+                               + log_lines(log_dir, mode, "order event received") + log_lines(log_dir, mode, "async work")
+                               + log_lines(log_dir, mode, "scheduled tick"))
     print("\n--- 애플리케이션 로그 (traceId/spanId 상관관계 확인)")
     print("\n".join(result["app_log_lines"]))
     (OUT / f"{tag + '-' if tag else ''}{mode}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -324,10 +360,11 @@ def main() -> None:
     parser.add_argument("modes", nargs="+", choices=list(MODES))
     parser.add_argument("--scenarios", nargs="+", default=list(SCENARIOS), help="POST /orders 쿼리스트링 목록")
     parser.add_argument("--tag", default="", help="결과 파일 접두사 (예: 002)")
+    parser.add_argument("--jvm-arg", action="append", default=[], help="모든 서비스에 추가할 JVM 옵션 (--jvm-arg=-Dk=v)")
     parser.add_argument("--java", default=str(Path(os.environ["JAVA_HOME"]) / "bin/java") if "JAVA_HOME" in os.environ else "java")
     args = parser.parse_args()
     for mode in args.modes:
-        run_mode(mode, args.java, args.scenarios, args.tag)
+        run_mode(mode, args.java, args.scenarios, args.tag, args.jvm_arg)
 
 
 if __name__ == "__main__":
