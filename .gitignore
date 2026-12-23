@@ -27,3 +27,7 @@ infra/**/data/
 # Claude Code / plugin local state
 .claude/settings.local.json
 .bkit/
+
+# Python
+__pycache__/
+*.pyc

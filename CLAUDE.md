@@ -120,6 +120,8 @@ agent 모드는 콘솔에 traceId가 **찍히지 않는다**. 대신 Agent가 �
 
 ## 5. 개발 명령어
 
+실험별 재현 방법, 판정 기준, 수동 테스트 방법은 **`docs/TESTING.md`**에 정리했다.
+
 ```bash
 # 인프라 기동 (Collector, Tempo, Prometheus, Loki, Grafana, Kafka, PostgreSQL)
 docker compose -f infra/docker-compose.yml up -d

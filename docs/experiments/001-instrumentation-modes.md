@@ -53,6 +53,7 @@ order SERVER http post /orders
 ### micrometer-jdbc (+ datasource-micrometer-spring-boot 1.5.1)
 - JDBC span 생성됨: `connection`, `query`, `result-set`, `generated-keys` (이름이 일반적이라 어떤 쿼리인지 span 이름만으로는 구분 불가)
 - 나머지 구조는 micrometer 와 동일
+- 참고: 이 실행 당시 하네스의 `db_spans` 집계는 datasource-micrometer span(`jdbc.datasource.*` 속성)을 세지 못해 0으로 나왔다. 판정은 span 트리로 했고, 집계 로직은 2026-12-23에 수정했다
 
 ### agent (Agent 만, bridge/SDK 의존성 제외)
 
