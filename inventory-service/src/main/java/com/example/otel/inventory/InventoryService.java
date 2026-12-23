@@ -26,6 +26,13 @@ public class InventoryService {
         }
     }
 
+    @Transactional(readOnly = true)
+    public long stock(Long productId) {
+        return productRepository.findById(productId)
+                .orElseThrow(() -> new IllegalArgumentException("product not found: " + productId))
+                .getStock();
+    }
+
     @Transactional
     public ReserveResult reserve(Long productId, long quantity) {
         Product product = productRepository.findById(productId)

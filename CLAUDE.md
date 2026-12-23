@@ -3,8 +3,7 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드) 완료.
-> @Scheduled 경로는 아직 없다. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
+> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -33,7 +32,7 @@ flowchart LR
     inventory -->|JPA| pg
     order -->|Kafka: order-created| kafka[(Kafka)]
     kafka --> notification["notification-service :8093"]
-    notification -->|"@Async / @Scheduled / 가상 스레드"| notification
+    order -->|"@Async / @Scheduled / 가상 스레드 (실험 003·004)"| order
 
     order & inventory & notification -->|OTLP gRPC 4317 / HTTP 4318| collector[OTel Collector]
     collector --> tempo[Tempo]
@@ -51,9 +50,9 @@ opentelmetry/
 ├── build.gradle.kts              # 공통 플러그인/버전 관리
 ├── gradle/libs.versions.toml     # 버전 카탈로그 (OTel, Micrometer 버전은 여기서만 관리)
 ├── common/                       # /debug/otel 진단 엔드포인트, agent 모드용 OpenTelemetry 빈
-├── order-service/                # 진입점: HTTP → inventory 호출, DB 저장, Kafka 발행
+├── order-service/                # 진입점: HTTP → inventory 호출, DB 저장, Kafka 발행, async/ (실험 003), scheduled/ (실험 004)
 ├── inventory-service/            # 재고 조회/차감 HTTP API, DB
-├── notification-service/         # Kafka 소비 (order-placed). @Async/@Scheduled/가상 스레드 경계 실험 예정
+├── notification-service/         # Kafka 소비 (order-placed)
 ├── infra/
 │   ├── docker-compose.yml
 │   ├── otel-collector/config.yaml
@@ -111,7 +110,7 @@ Spring 프로파일은 모드 이름과 같게 활성화된다 (`spring.profiles
 | DB (JPA/JDBC) | ✅ agent 모드는 spring-data → hibernate → jdbc 계층의 span이 의미 있는 이름(`SELECT otel.product`)으로 자동 생성된다. micrometer 모드는 기본으로 0개이고, `datasource-micrometer`를 넣으면 `query`/`connection` 같은 일반 이름으로 생성된다 |
 | `@Async` | ✅ micrometer 모드는 `ContextPropagatingTaskDecorator` **빈을 등록해야** 전파된다. 빈이 하나면 Boot가 `applicationTaskExecutor`에 자동 적용한다. agent 모드는 설정 없이 전파된다 (실험 003) |
 | 가상 스레드 | ✅ 가상 스레드 여부는 결과를 바꾸지 않는다. decorator 유무(micrometer)와 실행기 종류가 결정한다. `Thread.ofVirtual().start()`는 **agent도 전파하지 않는다**. Spring 밖 실행기(`Executors.new*`, executor를 생략한 `CompletableFuture.runAsync`)는 micrometer 모드에서 끊긴다. 비동기 실행은 주입받은 `TaskExecutor`로만 한다 (실험 003) |
-| `@Scheduled` | 실행마다 새 root trace가 생성되는지 확인 |
+| `@Scheduled` | ✅ 두 모드 모두 설정 없이 실행마다 새 root trace(INTERNAL)를 만든다. 스레드를 재사용해도 context가 남지 않는다. span 이름이 모드마다 다르다(`task stock-sync-job.sync-stock` vs `StockSyncJob.syncStock`). 주기가 짧으면 trace 양이 많아진다 (실험 004). 스케줄 작업은 `app.scheduled.enabled=true`일 때만 켜진다 |
 | Baggage | `management.tracing.baggage.remote-fields`, MDC 연동(`correlation-fields`)으로 로그에 값이 실리는지 |
 
 로그 상관관계 ✅: micrometer 모드는 Boot 기본 correlation 패턴으로 콘솔에 `[traceId-spanId]`가 찍힌다. OTLP 로그 export는 하지 않는다.
@@ -142,6 +141,7 @@ curl localhost:8091/debug/otel     # OpenTelemetry 빈/Global/Agent 부착 여�
 ./gradlew bootJar -PotelMode=micrometer && ./gradlew bootJar -PotelMode=agent && ./gradlew downloadAgent
 python -I scripts/experiment.py micrometer agent                       # 001: HTTP/JPA
 python -I scripts/experiment.py micrometer micrometer-kafka-obs agent --tag 002 --scenarios "client=builder&manual=observation"   # 002: Kafka
+# 003(@Async), 004(@Scheduled) 실행 명령은 scripts/experiment.py 상단 docstring 참고
 ```
 
 - Grafana: http://localhost:3000 (Explore → Tempo에서 traceId 검색)

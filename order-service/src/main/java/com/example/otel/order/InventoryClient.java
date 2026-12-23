@@ -73,6 +73,16 @@ public class InventoryClient {
         }
     }
 
+    /** 실험 004: 수동 span 없이 프레임워크 계측만으로 호출 (스케줄러 root span 아래 붙는지 확인). */
+    @SuppressWarnings("unchecked")
+    public long stock(Long productId) {
+        Map<String, Object> body = builderClient.get()
+                .uri("/inventory/{productId}", productId)
+                .retrieve()
+                .body(Map.class);
+        return body == null ? -1 : ((Number) body.get("stock")).longValue();
+    }
+
     @SuppressWarnings("unchecked")
     private boolean call(Long productId, long quantity, ClientType clientType) {
         RestClient client = clientType == ClientType.RAW ? rawClient : builderClient;
