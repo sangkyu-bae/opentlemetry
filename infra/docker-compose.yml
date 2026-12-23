@@ -1,5 +1,46 @@
 name: otel-lab
 
+# 사용법
+#   관측 인프라만:   docker compose -f infra/docker-compose.yml up -d
+#   + 서비스 3개:     docker compose -f infra/docker-compose.yml --profile apps up -d --build
+#   계측 모드 전환:   OTEL_MODE=agent docker compose -f infra/docker-compose.yml --profile apps up -d --build
+#   자세한 내용:      docs/TESTING-COMPOSE.md, skill /deploy-infra /deploy-apps /deploy-all
+
+x-app: &app
+  profiles: ["apps"]
+  restart: on-failure
+  depends_on: &app-deps
+    postgres:
+      condition: service_healthy
+    kafka:
+      condition: service_healthy
+    otel-collector:
+      condition: service_started
+
+x-app-build: &app-build
+  context: ..
+  dockerfile: docker/app.Dockerfile
+
+# application.yml 의 localhost 주소를 compose 네트워크 주소로 덮어쓴다 (Spring relaxed binding)
+x-app-env: &app-env
+  OTEL_MODE: ${OTEL_MODE:-micrometer}
+  SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/otel
+  SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+  MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector:4318/v1/traces
+  MANAGEMENT_OTLP_METRICS_EXPORT_URL: http://otel-collector:4318/v1/metrics
+  SPRING_KAFKA_TEMPLATE_OBSERVATIONENABLED: "true"     # 실험 002: micrometer 모드 Kafka 전파
+  SPRING_KAFKA_LISTENER_OBSERVATIONENABLED: "true"
+  APP_ASYNC_CONTEXTPROPAGATION: "true"                  # 실험 003: @Async context 전파
+  # 아래는 agent 모드에서만 읽힌다 (micrometer 모드에서는 무시됨)
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_METRIC_EXPORT_INTERVAL: "10000"
+
+x-app-health: &app-health
+  interval: 5s
+  timeout: 3s
+  retries: 40
+  start_period: 20s
+
 services:
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.167.0
@@ -60,16 +101,23 @@ services:
       POSTGRES_PASSWORD: otel
     ports:
       - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U otel -d otel"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
   kafka:
     image: apache/kafka:4.3.2
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      # PLAINTEXT: 호스트(로컬 JVM, 실험 하네스)용 localhost:9092 / DOCKER: compose 네트워크 안의 서비스용 kafka:19092
+      KAFKA_LISTENERS: PLAINTEXT://:9092,DOCKER://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,DOCKER://kafka:19092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,DOCKER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
@@ -77,3 +125,69 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
     ports:
       - "9092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # ---------------------------------------------------------------------------
+  # 서비스 3개 (profile: apps). 로컬 JVM 실행(bootRun, 실험 하네스)과 같은 포트를 쓰므로 동시에 띄우지 않는다.
+  # 전파 설정은 실험 002·003 의 권장값을 켜 둔다 (Kafka observation, @Async context 전파).
+  # ---------------------------------------------------------------------------
+  inventory-service:
+    <<: *app
+    image: otel-lab/inventory-service:${OTEL_MODE:-micrometer}
+    build:
+      <<: *app-build
+      args:
+        SERVICE: inventory-service
+        OTEL_MODE: ${OTEL_MODE:-micrometer}
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: inventory-service
+    ports:
+      - "8092:8092"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "curl", "-fs", "http://localhost:8092/actuator/health"]
+
+  order-service:
+    <<: *app
+    image: otel-lab/order-service:${OTEL_MODE:-micrometer}
+    build:
+      <<: *app-build
+      args:
+        SERVICE: order-service
+        OTEL_MODE: ${OTEL_MODE:-micrometer}
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: order-service
+      INVENTORY_BASE_URL: http://inventory-service:8092
+      APP_SCHEDULED_ENABLED: ${APP_SCHEDULED_ENABLED:-false}   # 실험 004 스케줄 작업
+    ports:
+      - "8091:8091"
+    depends_on:
+      <<: *app-deps
+      inventory-service:
+        condition: service_healthy
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "curl", "-fs", "http://localhost:8091/actuator/health"]
+
+  notification-service:
+    <<: *app
+    image: otel-lab/notification-service:${OTEL_MODE:-micrometer}
+    build:
+      <<: *app-build
+      args:
+        SERVICE: notification-service
+        OTEL_MODE: ${OTEL_MODE:-micrometer}
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: notification-service
+    ports:
+      - "8093:8093"
+    healthcheck:
+      <<: *app-health
+      test: ["CMD", "curl", "-fs", "http://localhost:8093/actuator/health"]

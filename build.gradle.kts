@@ -33,6 +33,15 @@ tasks.register<Copy>("downloadAgent") {
     rename { agentJar.asFile.name }
 }
 
+// Docker 이미지 빌드용 (docker/app.Dockerfile): Gradle 캐시에 받아 둔 agent jar 의 경로만 출력한다.
+// 이미지 빌드 안에서 downloadAgent(Copy)로 만든 파일은 Docker Desktop(WSL2)에서 목록에는 보이지만 열리지 않았다.
+// 그래서 캐시 원본을 셸의 cp 로 복사한다.
+tasks.register("printAgentPath") {
+    description = "Gradle 캐시에 있는 OTel Java Agent jar 경로를 출력한다 (Docker 빌드용)."
+    val files = agentDownload
+    doLast { println(files.singleFile.absolutePath) }
+}
+
 subprojects {
     apply(plugin = "java")
     group = "com.example.otel"

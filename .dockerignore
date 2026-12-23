@@ -1,0 +1,13 @@
+# 빌드 컨텍스트는 저장소 루트. 이미지 빌드에 필요한 소스만 보낸다.
+.git
+.gradle
+.idea
+.vscode
+.bkit
+.claude
+**/build
+docs
+scripts
+infra
+*.md
+!**/src/**/*.md
