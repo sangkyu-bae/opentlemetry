@@ -1,3 +1,3 @@
 rootProject.name = "opentelmetry"
 
-include("common", "order-service", "inventory-service")
+include("common", "order-service", "inventory-service", "notification-service")

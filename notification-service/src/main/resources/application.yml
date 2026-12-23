@@ -1,0 +1,38 @@
+server:
+  port: 8093
+
+spring:
+  application:
+    name: notification-service
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      auto-offset-reset: earliest   # 기동 직후 발행된 이벤트를 놓치지 않도록
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,shutdown
+  endpoint:
+    shutdown:
+      access: unrestricted   # 실험 하네스의 정상 종료용 (consumer group 이탈, telemetry flush). 운영 금지
+  tracing:
+    sampling:
+      probability: 1.0   # 실험용: 전량 샘플링
+  otlp:
+    tracing:
+      endpoint: http://localhost:4318/v1/traces
+    metrics:
+      export:
+        url: http://localhost:4318/v1/metrics
+        step: 10s
+
+---
+spring:
+  config:
+    activate:
+      on-profile: agent
+management:
+  tracing:
+    enabled: false

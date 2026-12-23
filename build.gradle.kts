@@ -49,7 +49,22 @@ subprojects {
     tasks.withType<JavaCompile> { options.compilerArgs.add("-parameters") }
 }
 
-val services = listOf(project(":order-service"), project(":inventory-service"))
+val services = listOf(project(":order-service"), project(":inventory-service"), project(":notification-service"))
+val jpaServices = listOf(project(":order-service"), project(":inventory-service"))
+val kafkaServices = listOf(project(":order-service"), project(":notification-service"))
+
+configure(jpaServices) {
+    dependencies {
+        "implementation"("org.springframework.boot:spring-boot-starter-data-jpa")
+        "runtimeOnly"("org.postgresql:postgresql")
+    }
+}
+configure(kafkaServices) {
+    dependencies {
+        "implementation"("org.springframework.kafka:spring-kafka")
+    }
+}
+
 configure(services) {
     apply(plugin = "org.springframework.boot")
 
@@ -57,8 +72,6 @@ configure(services) {
         "implementation"(project(":common"))
         "implementation"("org.springframework.boot:spring-boot-starter-web")
         "implementation"("org.springframework.boot:spring-boot-starter-actuator")
-        "implementation"("org.springframework.boot:spring-boot-starter-data-jpa")
-        "runtimeOnly"("org.postgresql:postgresql")
 
         if (useBridge) {
             "implementation"("io.micrometer:micrometer-tracing-bridge-otel")
