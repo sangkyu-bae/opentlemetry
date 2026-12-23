@@ -3,10 +3,12 @@ name: otel-lab
 services:
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.167.0
-    command: ["--config=/etc/otelcol/config.yaml"]
+    # OTELCOL_CONFIG 로 설정 파일 교체 (기본 config.yaml, 실험 005 는 config-noise.yaml)
+    command: ["--config=/etc/otelcol/${OTELCOL_CONFIG:-config.yaml}"]
     user: "0"   # 로컬 실험: file exporter 가 bind mount 에 쓸 수 있도록
     volumes:
       - ./otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+      - ./otel-collector/config-noise.yaml:/etc/otelcol/config-noise.yaml:ro
       - ./otel-collector/data:/data
     ports:
       - "4317:4317"   # OTLP gRPC

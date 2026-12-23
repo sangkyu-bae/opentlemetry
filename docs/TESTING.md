@@ -1,6 +1,6 @@
 # 테스트 가이드
 
-실험 001~004를 직접 재현하고 결과를 판정하는 방법을 정리한 문서입니다.
+실험 001~005를 직접 재현하고 결과를 판정하는 방법을 정리한 문서입니다.
 테스트 방법은 두 가지입니다.
 
 | 방법 | 용도 | 도구 |
@@ -90,10 +90,11 @@ python -I scripts/experiment.py <모드...> [--scenarios <시나리오...>] [--t
 
 | 옵션 | 설명 |
 |---|---|
-| 모드 | `micrometer`, `micrometer-jdbc`, `micrometer-kafka-obs`, `micrometer-ctx`, `micrometer-vt`, `micrometer-vt-ctx`, `agent`, `agent-vt`, `both` |
-| `--scenarios` | 기본값은 실험 001의 3개 시나리오. 형식은 세 가지: `client=..&manual=..` → `POST /orders?...`, `/경로` → order-service에 그 경로로 POST, `wait:<초>` → 요청 없이 대기 |
+| 모드 | `micrometer`, `micrometer-jdbc`, `micrometer-kafka-obs`, `micrometer-ctx`, `micrometer-vt`, `micrometer-vt-ctx`, `micrometer-noise-obs`, `micrometer-noise-sampler`, `agent`, `agent-vt`, `agent-noise-disable`, `both` |
+| `--scenarios` | 기본값은 실험 001의 3개 시나리오. 형식은 네 가지: `client=..&manual=..` → `POST /orders?...`, `/경로` → order-service에 그 경로로 POST, `wait:<초>` → 요청 없이 대기, `mixed:<초>` → health 반복 호출 + 업무 요청 1건 |
 | `--tag` | 결과 파일 접두사 (예: `002` → `002-agent.json`) |
 | `--jvm-arg` | 모든 서비스에 붙일 JVM 옵션. 반드시 `=`로 붙여 씁니다 (`--jvm-arg=-Dk=v`) |
+| `--flush-wait` | 요청 뒤 span을 모으는 대기 시간(초, 기본 8). Collector `tail_sampling`을 쓸 때는 15 |
 
 ### 2.3 결과물
 | 경로 | 내용 |
@@ -255,6 +256,54 @@ python -I scripts/experiment.py micrometer micrometer-vt agent agent-vt --tag 00
 ./gradlew :order-service:bootRun -PotelMode=micrometer --args='--app.scheduled.enabled=true'
 # 로그에서 "scheduled tick" 확인 → Grafana에서 해당 traceId 검색
 ```
+
+---
+
+## 6-1. 실험 005: 노이즈 줄이기
+
+**무엇을 보나**: health check와 주기 작업 trace를 없애는 방법 세 가지(계측 끄기, Sampler, Collector)를 비교합니다. 업무 trace와 메트릭이 남는지도 함께 봅니다.
+
+`mixed:<초>` 시나리오는 1초마다 서비스 3개의 `/actuator/health`를 호출하고, 중간에 `POST /orders`를 1건 보냅니다. 스케줄 작업도 함께 켭니다.
+
+### 자동 (앱 수준)
+```bash
+python -I scripts/experiment.py micrometer micrometer-noise-obs micrometer-noise-sampler agent agent-noise-disable \
+  --tag 005 --jvm-arg=-Dapp.scheduled.enabled=true --scenarios mixed:12
+```
+
+### 자동 (Collector 수준)
+Collector 설정을 바꿔서 돌리고, **끝나면 반드시 되돌립니다.**
+```bash
+OTELCOL_CONFIG=config-noise.yaml docker compose -f infra/docker-compose.yml up -d otel-collector
+docker inspect otel-lab-otel-collector-1 --format '{{json .Args}}'   # config-noise.yaml 인지 확인
+python -I scripts/experiment.py micrometer agent --tag 005-collector --flush-wait 15 \
+  --jvm-arg=-Dapp.scheduled.enabled=true --scenarios mixed:12
+docker compose -f infra/docker-compose.yml up -d otel-collector      # 기본 설정 복구
+```
+PowerShell에서는 `$env:OTELCOL_CONFIG = "config-noise.yaml"`로 지정하고, 복구할 때는 `Remove-Item Env:OTELCOL_CONFIG` 후 다시 `up -d` 합니다.
+`--flush-wait 15`는 `tail_sampling`이 trace를 5초 동안 모은 뒤 내보내기 때문에 필요합니다.
+
+### 판정 기준
+`summary.noise`와 `summary.metrics`를 봅니다.
+
+| 방식 | health | scheduled | other | 메트릭 |
+|---|---|---|---|---|
+| 기준 (`micrometer`, `agent`) | 36 | 9~10 | 0~1 | 그대로 |
+| `micrometer-noise-obs` | 0 | 0 | 10 이상 (고아 HTTP client root) | `/actuator/health`, `tasks.scheduled.execution` 사라짐 |
+| `micrometer-noise-sampler` | 36 | 9~10 | 0 | 그대로 (효과 없음) |
+| `agent-noise-disable` | 36 | 0 | 약 20 (고아 root) | 그대로 |
+| Collector + 두 모드 | 0 | 0 | 0 | 그대로 |
+
+- `business`는 모든 경우 1이고, `business_reaches_inventory`는 `[true]`여야 합니다.
+- `micrometer-noise-sampler`에서는 서비스 로그의 `sampler saw root name='<unspecified span name>'`이 이 방식이 동작하지 않는 근거입니다.
+
+### 관련 프로퍼티
+| 프로퍼티 | 효과 |
+|---|---|
+| `app.noise.exclude-actuator=true` | `/actuator` 요청의 Observation을 끔 (`ObservationPredicate`) |
+| `management.observations.enable.tasks.scheduled.execution=false` | 스케줄 Observation을 끔 |
+| `app.noise.sampler=true` | 이름 기반 `Sampler` 빈 등록 (micrometer 모드만) |
+| `otel.instrumentation.spring-scheduling.enabled=false` | Agent의 스케줄 계측을 끔 |
 
 ---
 

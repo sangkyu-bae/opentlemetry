@@ -1,0 +1,60 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+# 실험 005 ③: Collector 에서 노이즈 trace 를 통째로 버리는 설정.
+# 사용: OTELCOL_CONFIG=config-noise.yaml docker compose -f infra/docker-compose.yml up -d otel-collector
+processors:
+  tail_sampling:
+    decision_wait: 5s   # trace 의 span 이 모두 도착할 때까지 기다린 뒤 판단
+    policies:
+      - name: drop-noise
+        type: drop
+        drop:
+          drop_sub_policy:
+            - name: noise-span
+              type: ottl_condition
+              ottl_condition:
+                error_mode: ignore
+                span:
+                  - 'IsMatch(name, ".*/actuator.*")'          # health check (micrometer: "http get /actuator/health", agent: "GET /actuator/health")
+                  - 'IsMatch(name, "^task stock-sync-job\\.")'  # micrometer 스케줄 root
+                  - 'IsMatch(name, "^StockSyncJob\\.")'         # agent 스케줄 root
+      - name: keep-rest
+        type: always_sample
+
+exporters:
+  # 실험 결과 분석용 원본 기록 (scripts/experiment.py 가 읽는다)
+  file/traces:
+    path: /data/traces.jsonl
+  file/metrics:
+    path: /data/metrics.jsonl
+  file/logs:
+    path: /data/logs.jsonl
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  otlp_http/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [tail_sampling]
+      exporters: [otlp_grpc/tempo, file/traces, debug]
+    metrics:
+      receivers: [otlp]
+      exporters: [otlp_http/prometheus, file/metrics]
+    logs:
+      receivers: [otlp]
+      exporters: [otlp_http/loki, file/logs]
