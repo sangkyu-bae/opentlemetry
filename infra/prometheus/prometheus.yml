@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 15s
+
+# OTLP 로 받은 resource attribute 중 service.name 등을 라벨로 승격
+otlp:
+  promote_resource_attributes:
+    - service.name
+    - service.instance.id
+
+storage:
+  tsdb:
+    out_of_order_time_window: 30m

@@ -3,7 +3,8 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: 초기화 단계(문서만 존재). 아래 구조·명령어는 **목표 설계**이며, 코드가 추가되면 실제 내용에 맞게 이 문서를 갱신합니다.
+> 현재 상태: order/inventory 서비스 + HTTP·JPA 경로 + 관측 인프라 구현, 실험 001(계측 모드 비교) 완료.
+> notification-service(Kafka/@Async/가상 스레드/@Scheduled)는 아직 없다. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -26,12 +27,12 @@ Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작�
 
 ```mermaid
 flowchart LR
-    client([curl / k6]) -->|HTTP| order[order-service :8081]
-    order -->|HTTP RestClient| inventory[inventory-service :8082]
+    client([curl / k6]) -->|HTTP| order[order-service :8091]
+    order -->|HTTP RestClient| inventory[inventory-service :8092]
     order -->|JPA| pg[(PostgreSQL)]
     inventory -->|JPA| pg
     order -->|Kafka: order-created| kafka[(Kafka)]
-    kafka --> notification[notification-service :8083]
+    kafka --> notification["notification-service :8093 (예정)"]
     notification -->|"@Async / @Scheduled / 가상 스레드"| notification
 
     order & inventory & notification -->|OTLP gRPC 4317 / HTTP 4318| collector[OTel Collector]
@@ -41,7 +42,7 @@ flowchart LR
     tempo & prom & loki --> grafana[Grafana :3000]
 ```
 
-### 모듈 구조 (목표)
+### 모듈 구조
 
 ```
 opentelmetry/
@@ -49,15 +50,17 @@ opentelmetry/
 ├── settings.gradle.kts
 ├── build.gradle.kts              # 공통 플러그인/버전 관리
 ├── gradle/libs.versions.toml     # 버전 카탈로그 (OTel, Micrometer 버전은 여기서만 관리)
-├── common/                       # 공통 DTO, 수동 계측 유틸(Tracer 래퍼 등)
+├── common/                       # /debug/otel 진단 엔드포인트, agent 모드용 OpenTelemetry 빈
 ├── order-service/                # 진입점: HTTP → inventory 호출, DB 저장, Kafka 발행
 ├── inventory-service/            # 재고 조회/차감 HTTP API, DB
-├── notification-service/         # Kafka 소비, @Async/@Scheduled/가상 스레드 경계 실험
+├── notification-service/         # (예정) Kafka 소비, @Async/@Scheduled/가상 스레드 경계 실험
 ├── infra/
 │   ├── docker-compose.yml
 │   ├── otel-collector/config.yaml
 │   ├── tempo/ prometheus/ loki/ grafana/   # 각 백엔드 설정 + Grafana provisioning
+│   ├── otel-collector/data/      # file exporter 출력 (traces/metrics/logs.jsonl, git 제외)
 │   └── agent/                    # opentelemetry-javaagent.jar 다운로드 위치 (git 제외)
+├── scripts/experiment.py         # 모드별 실험 하네스 (서비스 기동 → 요청 → span 트리/체크 출력)
 └── docs/
     └── experiments/              # 실험별 결과 기록 (아래 6절 참고)
 ```
@@ -69,19 +72,28 @@ opentelmetry/
 
 ## 3. 계측 모드 (가장 중요한 설계 규칙)
 
-세 가지 방식을 비교하는 것이 이 프로젝트의 핵심이다. **Java Agent와 Micrometer Tracing bridge를 동시에 켜면 HTTP server/client span이 중복 생성되고 두 개의 SDK가 공존**하므로, 실행 단위로 모드를 하나만 선택한다.
+세 가지 방식을 비교하는 것이 이 프로젝트의 핵심이다. 모드는 Gradle 속성으로 고르며, **의존성 자체가 바뀐다** (루트 `build.gradle.kts`).
+
+✅ **Java Agent와 Micrometer bridge를 함께 쓰면 안 된다** (실험 001). 같은 trace 안에 SERVER/CLIENT span이 중복되고, SDK 두 개가 공존해 resource가 둘로 갈라진다. 또 Agent가 Micrometer OTLP 메트릭 export 요청까지 계측해서 주인 없는 trace가 주기적으로 생긴다. `both` 모드는 이 문제를 재현하는 용도로만 쓴다.
 
 | 모드 | 실행 방법 (목표) | Trace 생성 주체 | 비고 |
 |---|---|---|---|
-| `agent` | `./gradlew :order-service:bootRun -PotelMode=agent` | Java Agent (bytecode 계측) | `micrometer-tracing-bridge-otel` 의존성 제외, `management.tracing.enabled=false` |
-| `micrometer` | `./gradlew :order-service:bootRun -PotelMode=micrometer` (기본값) | Spring Boot Observation API | Agent 미부착. Boot가 `OpenTelemetry` SDK 빈을 직접 구성 |
-| 수동 계측 | 위 두 모드 위에서 동작 | 개발자 코드 (`Tracer`, `Span`, `Baggage`) | OTel **API**에만 의존. SDK 의존 금지 |
+| `micrometer` (기본) | `-PotelMode=micrometer` | Spring Boot Observation API | Agent 미부착. Boot가 `OpenTelemetrySdk` 빈 구성. Global은 no-op ✅ |
+| `micrometer` + JDBC | `-PjdbcObservation=true` | 위 + datasource-micrometer | JDBC span 추가 (`query`, `connection` 등 일반 이름) ✅ |
+| `agent` | `-PotelMode=agent` | Java Agent (bytecode 계측) | bridge/exporter/registry-otlp 제외 → Boot SDK 빈 미생성 ✅. `OpenTelemetry` 빈 = Global(Agent) |
+| `both` | `-PotelMode=both` | 둘 다 | ❌ 안티패턴 재현 전용 |
+
+Spring 프로파일은 모드 이름과 같게 활성화된다 (`spring.profiles.active=<mode>`).
 
 ### 수동 계측 규칙
-- 비즈니스 코드는 `io.opentelemetry:opentelemetry-api`에만 의존한다. SDK·exporter 클래스를 직접 import하지 않는다.
-- `GlobalOpenTelemetry.get()`을 코드 곳곳에서 호출하지 않는다. `OpenTelemetry` 빈을 주입받아 `Tracer`를 만든다.
-  - `micrometer` 모드: Spring Boot가 만든 `OpenTelemetry` 빈 사용 (Boot는 Global을 등록하지 않으므로 Global을 쓰면 no-op이 된다).
-  - `agent` 모드: `GlobalOpenTelemetry.get()`을 감싸 빈으로 노출하는 설정을 `config/observability`에 두고 프로파일로 분기.
+- SDK·exporter 클래스를 비즈니스 코드에서 직접 import하지 않는다.
+- ✅ **수동 계측 API는 모드에 따라 정한다. "OTel API 하나로 통일"은 성립하지 않는다** (실험 001).
+  - `micrometer` 모드에서 OTel API로 만든 span을 `makeCurrent()`해도, 그 아래에서 일어나는 Observation 기반 호출(RestClient, JDBC 등)의 부모가 되지 못하고 **형제 span**으로 붙는다. 계측된 호출을 감싸야 한다면 **`Observation` API**를 쓴다. OTel API span은 자식이 없는 단독 작업에만 쓴다.
+  - `agent` 모드에서는 OTel API span이 정상적으로 부모가 된다. 반대로 `Observation`은 span을 만들지 않고 메트릭만 남긴다.
+- `GlobalOpenTelemetry.get()`을 코드 곳곳에서 호출하지 않는다. `OpenTelemetry` 빈을 주입받는다.
+  - `micrometer` 모드: Boot의 `OpenTelemetrySdk` 빈을 쓴다. Global은 no-op이다 ✅.
+  - `agent` 모드: `common`의 `AgentOpenTelemetryConfig`(`@Profile("agent")`)가 Global을 빈으로 노출한다. `@ConditionalOnMissingBean`을 쓰면 안 된다. 사용자 설정이 auto-configuration보다 먼저 평가되어 micrometer 모드에서 Boot SDK 빈이 밀려나기 때문이다.
+- no-op 여부를 확인할 때는 `spanBuilder(...).setNoParent()`로 검사한다. no-op Tracer는 부모 SpanContext를 그대로 감싸서 돌려주기 때문에, 요청 처리 중에 검사하면 no-op이어도 valid로 나온다 ✅.
 - `Span`을 시작하면 반드시 `try (Scope scope = span.makeCurrent()) { ... } finally { span.end(); }` 형태로 종료한다. 예외는 `span.recordException(e)` + `span.setStatus(StatusCode.ERROR)`.
 - Span 이름은 저카디널리티(`inventory.reserve`), 가변 값은 attribute로(`order.id`). 사용자 ID 등 고카디널리티 값을 metric label로 쓰지 않는다.
 - 커스텀 attribute 키는 `app.` 접두사를 붙이고, 표준이 있으면 OTel Semantic Conventions를 따른다.
@@ -94,19 +106,20 @@ opentelmetry/
 
 | 경로 | 확인 포인트 |
 |---|---|
-| 동기 HTTP | `RestClient`는 반드시 Spring이 주입한 `RestClient.Builder`로 생성해야 계측된다 (`RestClient.create()` 직접 호출 시 micrometer 모드에서 전파 누락). W3C `traceparent` 헤더 확인 |
+| 동기 HTTP | ✅ `RestClient`는 Spring이 주입한 `RestClient.Builder`로 만들어야 한다. micrometer 모드에서 `RestClient.create()`를 쓰면 trace가 둘로 끊긴다. agent 모드에서는 JDK HttpClient 자체가 계측되므로 둘 다 전파된다 |
 | Kafka | producer → consumer가 같은 trace로 이어지는지 / 별도 trace + span link인지. micrometer 모드에서는 `spring.kafka.template.observation-enabled=true`, `spring.kafka.listener.observation-enabled=true` 필요 |
-| DB (JPA/JDBC) | agent 모드는 JDBC span 자동 생성. micrometer 모드는 기본으로 JDBC span이 없으므로 `datasource-micrometer` 등 추가 필요 여부를 비교 |
+| DB (JPA/JDBC) | ✅ agent 모드는 spring-data → hibernate → jdbc 계층의 span이 의미 있는 이름(`SELECT otel.product`)으로 자동 생성된다. micrometer 모드는 기본으로 0개이고, `datasource-micrometer`를 넣으면 `query`/`connection` 같은 일반 이름으로 생성된다 |
 | `@Async` | `TaskExecutor`에 `ContextPropagatingTaskDecorator`가 없으면 micrometer 모드에서 context 유실 |
 | 가상 스레드 | `spring.threads.virtual.enabled=true` 상태에서 context 전파 여부 |
 | `@Scheduled` | 실행마다 새 root trace가 생성되는지 확인 |
 | Baggage | `management.tracing.baggage.remote-fields`, MDC 연동(`correlation-fields`)으로 로그에 값이 실리는지 |
 
-로그 상관관계: 모든 서비스 로그 패턴에 `traceId`/`spanId`를 포함한다 (Boot 3.x 기본 `logging.pattern.correlation` 활용).
+로그 상관관계 ✅: micrometer 모드는 Boot 기본 correlation 패턴으로 콘솔에 `[traceId-spanId]`가 찍힌다. OTLP 로그 export는 하지 않는다.
+agent 모드는 콘솔에 traceId가 **찍히지 않는다**. 대신 Agent가 로그를 OTLP로 내보내고, 각 레코드에 traceId가 들어 있어 Loki에서 trace와 연결된다. Agent가 쓰는 MDC 키는 `trace_id`/`span_id`다(미검증).
 
 ---
 
-## 5. 개발 명령어 (목표)
+## 5. 개발 명령어
 
 ```bash
 # 인프라 기동 (Collector, Tempo, Prometheus, Loki, Grafana, Kafka, PostgreSQL)
@@ -117,17 +130,24 @@ docker compose -f infra/docker-compose.yml up -d
 ./gradlew test
 ./gradlew :order-service:test --tests "*OrderTraceTest"
 
-# 서비스 실행 (모드 선택)
+# 서비스 실행 (모드 선택, agent 계열은 downloadAgent 자동 수행)
+./gradlew :inventory-service:bootRun -PotelMode=micrometer
 ./gradlew :order-service:bootRun -PotelMode=micrometer
-./gradlew :order-service:bootRun -PotelMode=agent
 
-# 요청 발생
-curl -X POST localhost:8081/orders -H 'Content-Type: application/json' -d '{"productId":1,"quantity":2}'
+# 요청 발생 (client=builder|raw, manual=otel|observation)
+curl -X POST "localhost:8091/orders?client=builder&manual=otel" -H 'Content-Type: application/json' -d '{"productId":1,"quantity":2}'
+curl localhost:8091/debug/otel     # OpenTelemetry 빈/Global/Agent 부착 여부 진단
+
+# 모드별 비교 실험 (jar 기반, 결과는 build/experiments/)
+./gradlew bootJar -PotelMode=micrometer && ./gradlew bootJar -PotelMode=agent && ./gradlew downloadAgent
+python -I scripts/experiment.py micrometer agent
 ```
 
 - Grafana: http://localhost:3000 (Explore → Tempo에서 traceId 검색)
-- Collector 디버깅: `debug` exporter(verbosity: detailed)를 켜서 Collector 로그로 수신 데이터를 확인한다.
-- Windows 환경이므로 Gradle wrapper는 PowerShell에서 `.\gradlew.bat`으로 실행해도 된다.
+- Collector 디버깅: `infra/otel-collector/data/*.jsonl`(file exporter 원본)이나 `debug` exporter 로그로 확인한다.
+- Collector 0.16x 기준 이름: `otlp_grpc`/`otlp_http` exporter를 쓴다(`otlp`/`otlphttp`는 deprecated). batch processor도 deprecated라 쓰지 않는다.
+- Windows: PATH에 `java`가 없다. Gradle은 `JAVA_HOME`을 Gradle이 받아 둔 JDK 21(`~/.gradle/jdks/eclipse_adoptium-21-*`)로 지정하고 실행한다. 툴체인도 같은 JDK를 자동으로 찾는다.
+- 로컬 8081 포트는 다른 프로세스가 쓰고 있어서 서비스 포트를 8091/8092/8093으로 정했다.
 
 ### 공통 설정 기준 (micrometer 모드)
 ```yaml
@@ -142,7 +162,7 @@ management:
       export:
         url: http://localhost:4318/v1/metrics
 ```
-agent 모드는 `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER` 등 **환경 변수**로 설정하고, 설정은 `bootRun` 태스크에서 주입한다.
+agent 모드는 `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT` 등 **환경 변수**로 설정한다. `bootRun` 태스크와 `scripts/experiment.py`가 같은 값을 주입한다. 두 곳을 같이 고쳐야 한다.
 
 ---
 
@@ -150,7 +170,7 @@ agent 모드는 `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES
 
 이 프로젝트의 산출물은 코드보다 **검증된 결론**이다.
 
-- 실험 1건 = `docs/experiments/NNN-주제.md` 1개 (예: `003-kafka-context-propagation.md`)
+- 실험 1건 = `docs/experiments/NNN-주제.md` 1개 (예: `001-instrumentation-modes.md`)
 - 형식: **가설 → 설정(모드/의존성/프로퍼티) → 재현 절차 → 결과(Grafana 캡처 또는 span 트리) → 결론/설계 원칙**
 - 결과가 예상과 다르면 그 원인(어떤 auto-configuration, 어떤 instrumentation이 동작/미동작했는지)까지 적는다.
 - 추측으로 결론을 쓰지 않는다. 실제 실행으로 확인되지 않은 내용은 "미검증"으로 표시한다.
@@ -169,7 +189,9 @@ agent 모드는 `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES
 
 - 모든 버전은 `gradle/libs.versions.toml`에서만 관리한다.
 - Micrometer / OTel SDK 버전은 Spring Boot BOM이 관리하는 버전을 우선 사용하고, 임의로 override하지 않는다. override가 필요하면 이유를 주석으로 남긴다.
-- OTel Java Agent jar는 저장소에 커밋하지 않는다 (`infra/agent/`에 Gradle 태스크로 다운로드, 버전은 카탈로그에서 관리).
+- OTel Java Agent jar는 저장소에 커밋하지 않는다. `./gradlew downloadAgent`로 `infra/agent/`에 받고, 버전은 카탈로그에서 관리한다.
+- `datasource-micrometer`는 1.x를 쓴다. 1.x가 Boot 3.x용이고 2.x는 Boot 4.x용이다.
+- 2026-12 기준 Maven Central 최신은 Boot 4.2.x이고, 3.5 라인의 최신 패치는 3.5.16이다. 3.5의 OSS 지원 기간은 spring.io에서 다시 확인해야 한다(미확인). Boot 4.x로 올리는 것은 별도 실험으로 다룬다.
 - `opentelemetry-spring-boot-starter`는 이번 비교 대상에서 제외한다. 추가하면 micrometer bridge와 SDK가 중복 구성되므로 도입 시 별도 실험으로 다룬다.
 
 ---
