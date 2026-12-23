@@ -1,0 +1,29 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+out/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env / secrets
+.env
+*.env
+
+# OpenTelemetry Java Agent (Gradle 태스크로 다운로드)
+infra/agent/*.jar
+
+# Local runtime data
+infra/**/data/
+*.log
+
+# Claude Code / plugin local state
+.claude/settings.local.json
+.bkit/
