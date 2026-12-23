@@ -205,7 +205,9 @@ def render_tree(spans: list[dict]) -> list[str]:
 
 def is_db(span: dict) -> bool:
     a = span["attributes"]
-    return any(k in a for k in ("db.system", "db.system.name", "jdbc.url")) or "jdbc" in span["scope"].lower()
+    # Agent: db.system(.name) / datasource-micrometer: jdbc.datasource.* (scope 가 org.springframework.boot 라 scope 로는 구분 불가)
+    return (any(k in a for k in ("db.system", "db.system.name", "jdbc.url")) or any(k.startswith("jdbc.") for k in a)
+            or "jdbc" in span["scope"].lower())
 
 
 def analyze(spans: list[dict]) -> dict:
