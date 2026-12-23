@@ -1,0 +1,39 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+# batch processor 는 0.16x 에서 deprecated → exporter 기본 sending_queue 배칭 사용
+exporters:
+  # 실험 결과 분석용 원본 기록 (scripts/experiment.py 가 읽는다)
+  file/traces:
+    path: /data/traces.jsonl
+  file/metrics:
+    path: /data/metrics.jsonl
+  file/logs:
+    path: /data/logs.jsonl
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  otlp_http/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp_grpc/tempo, file/traces, debug]
+    metrics:
+      receivers: [otlp]
+      exporters: [otlp_http/prometheus, file/metrics]
+    logs:
+      receivers: [otlp]
+      exporters: [otlp_http/loki, file/logs]

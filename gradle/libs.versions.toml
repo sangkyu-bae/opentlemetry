@@ -1,0 +1,14 @@
+[versions]
+spring-boot = "3.5.16"
+# OTel Java Agent: 앱이 쓰는 opentelemetry-api(Boot BOM 관리 버전)와 독립적으로 버전을 올릴 수 있다.
+otel-javaagent = "2.34.0"
+# 1.x 라인이 Spring Boot 3.x 대상 (2.x는 Boot 4.x 대상)
+datasource-micrometer = "1.5.1"
+
+[libraries]
+spring-boot-bom = { module = "org.springframework.boot:spring-boot-dependencies", version.ref = "spring-boot" }
+otel-javaagent = { module = "io.opentelemetry.javaagent:opentelemetry-javaagent", version.ref = "otel-javaagent" }
+datasource-micrometer = { module = "net.ttddyy.observation:datasource-micrometer-spring-boot", version.ref = "datasource-micrometer" }
+
+[plugins]
+spring-boot = { id = "org.springframework.boot", version.ref = "spring-boot" }
