@@ -7,6 +7,9 @@
 |---|---|---|
 | **자동 하네스** | 모드별 결과를 같은 조건에서 비교·판정 | `scripts/experiment.py` |
 | **수동 테스트** | 요청 하나를 직접 보내고 Grafana에서 trace를 눈으로 확인 | `bootRun` + `curl` + Grafana |
+| **compose 전체 스택** | 서비스까지 컨테이너로 띄워서 확인 (JDK 불필요) | [`TESTING-COMPOSE.md`](TESTING-COMPOSE.md) |
+
+> compose로 띄운 서비스가 남아 있으면 포트(8091~8093)가 겹쳐서 하네스와 bootRun이 실패합니다. 먼저 서비스 컨테이너를 내리세요 (`/deploy-apps stop`).
 
 이 문서의 명령은 모두 2026-12-23에 `main`(실험 004 merge 후)에서 직접 실행해 확인했습니다.
 

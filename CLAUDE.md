@@ -59,7 +59,10 @@ opentelmetry/
 │   ├── tempo/ prometheus/ loki/ grafana/   # 각 백엔드 설정 + Grafana provisioning
 │   ├── otel-collector/data/      # file exporter 출력 (traces/metrics/logs.jsonl, git 제외)
 │   └── agent/                    # opentelemetry-javaagent.jar 다운로드 위치 (git 제외)
+├── docker/                       # 서비스 공용 Dockerfile, entrypoint (OTEL_MODE 로 모드 전환)
+├── .claude/skills/deploy-*/      # 배포 skill: /deploy-infra, /deploy-apps, /deploy-all
 ├── scripts/experiment.py         # 모드별 실험 하네스 (서비스 기동 → 요청 → span 트리/체크 출력)
+├── scripts/compose_smoke.py      # compose 전체 스택 스모크 테스트 (Tempo 에서 trace 판정)
 └── docs/
     └── experiments/              # 실험별 결과 기록 (아래 6절 참고)
 ```
@@ -126,6 +129,14 @@ agent 모드는 콘솔에 traceId가 **찍히지 않는다**. 대신 Agent가 �
 ## 5. 개발 명령어
 
 실험별 재현 방법, 판정 기준, 수동 테스트 방법은 **`docs/TESTING.md`**에 정리했다.
+서비스까지 docker compose로 띄우는 방법은 **`docs/TESTING-COMPOSE.md`**에 있다.
+
+- 실행 방식은 두 가지다.
+  - **로컬 JVM**: 하네스, bootRun. 실험과 모드 비교에 쓴다.
+  - **compose**: `--profile apps`, `OTEL_MODE=micrometer|agent`. 전체 스택을 띄워서 볼 때 쓴다.
+- 두 방식은 같은 포트(8091~8093)를 쓰므로 동시에 띄우지 않는다.
+- compose 서비스는 Kafka observation과 `@Async` 전파(실험 002, 003)를 항상 켠 상태로 뜬다.
+- 서비스 실행 설정은 네 곳에 나뉘어 있다: `bootRun`, `scripts/experiment.py`, compose `x-app-env`, `docker/entrypoint.sh`. 하나를 바꾸면 나머지도 함께 맞춘다.
 
 ```bash
 # 인프라 기동 (Collector, Tempo, Prometheus, Loki, Grafana, Kafka, PostgreSQL)
