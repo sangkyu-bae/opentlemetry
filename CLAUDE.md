@@ -3,7 +3,7 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled), 005(노이즈 줄이기) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
+> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled), 005(노이즈 줄이기), 009(eBPF 서버 감시), 010(SSH 접속 추적) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -57,12 +57,14 @@ opentelmetry/
 │   ├── docker-compose.yml
 │   ├── otel-collector/config.yaml
 │   ├── tempo/ prometheus/ loki/ grafana/   # 각 백엔드 설정 + Grafana provisioning
+│   ├── ebpf/                     # 실험 009, 010: Tetragon, 정책, VM 이미지
 │   ├── otel-collector/data/      # file exporter 출력 (traces/metrics/logs.jsonl, git 제외)
 │   └── agent/                    # opentelemetry-javaagent.jar 다운로드 위치 (git 제외)
 ├── docker/                       # 서비스 공용 Dockerfile, entrypoint (OTEL_MODE 로 모드 전환)
 ├── .claude/skills/deploy-*/      # 배포 skill: /deploy-infra, /deploy-apps, /deploy-all
 ├── scripts/experiment.py         # 모드별 실험 하네스 (서비스 기동 → 요청 → span 트리/체크 출력)
 ├── scripts/compose_smoke.py      # compose 전체 스택 스모크 테스트 (Tempo 에서 trace 판정)
+├── scripts/ebpf_lab.py           # 실험 009, 010: eBPF 이벤트와 SSH 접속 로그 검증 (컨테이너, KVM VM)
 └── docs/
     └── experiments/              # 실험별 결과 기록 (아래 6절 참고)
 ```

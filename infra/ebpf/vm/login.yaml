@@ -1,0 +1,56 @@
+# 실험 010: 접속 IP(sshd 로그)와 audit 세션 번호(logind 로그)를 모은다. VM 에서만 collector.yaml 과 함께 읽는다.
+#   sshd   "Accepted ... from <IP>"  : app.ssh.connection_id + client.address
+#   logind "New session <번호>"      : app.ssh.connection_id + app.session.id   ← 둘을 이어 준다
+#   Tetragon 이벤트                  : app.session.id
+receivers:
+  journald/login:
+    directory: /var/log/journal
+    start_at: beginning
+    # 이름만으로 고르면 누구나 logger -t sshd 로 위조할 수 있어서 root 가 보낸 것(_UID=0)만 받는다.
+    # _EXE 로 고르면 안 된다. journald 가 나중에 /proc 에서 찾는 값이라, 바로 종료하는 sshd(거부된 접속)의 로그가 빠진다 (60건 중 26건)
+    matches:
+      - SYSLOG_IDENTIFIER: sshd
+        _UID: "0"
+      - SYSLOG_IDENTIFIER: systemd-logind
+        _UID: "0"
+
+processors:
+  resource/login:
+    attributes:
+      - {key: service.name, value: os-login, action: upsert}
+      - {key: host.name, value: "${env:EBPF_HOST_NAME:-target-server}", action: upsert}
+  transform/login:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(cache["boot"], Substring(body["_BOOT_ID"], 0, 8))
+          - set(cache["sshd"], true) where body["SYSLOG_IDENTIFIER"] == "sshd"
+          # logind 의 LEADER 는 접속마다 새로 생기는 sshd 의 PID 다
+          - set(attributes["app.ssh.connection_id"], Concat([cache["boot"], body["_PID"]], "-")) where cache["sshd"] == true
+          - set(attributes["app.ssh.connection_id"], Concat([cache["boot"], body["LEADER"]], "-")) where cache["sshd"] == nil and body["LEADER"] != nil
+          - set(attributes["app.session.id"], Concat([cache["boot"], body["SESSION_ID"]], "-")) where cache["sshd"] == nil and body["LEADER"] != nil
+          - set(attributes["app.login.event"], "session") where attributes["app.session.id"] != nil
+          - set(body, body["MESSAGE"])
+          # 계정 이름은 접속하는 쪽이 정한다. 이름에 "from 1.2.3.4" 를 넣어도 속지 않도록 줄 끝을 고정한다
+          - >-
+            merge_maps(cache, ExtractPatterns(body, "^Accepted (?P<method>\\S+) for (?P<user>.*) from (?P<ip>\\S+) port (?P<port>\\d+) ssh2(: \\S+ (?P<key>SHA256:\\S+))?$$"), "upsert") where cache["sshd"] == true
+          - set(attributes["app.login.event"], "accepted") where cache["ip"] != nil
+          - >-
+            merge_maps(cache, ExtractPatterns(body, "^Invalid user (?P<user>.*) from (?P<ip>\\S+) port (?P<port>\\d+)$$"), "upsert") where cache["sshd"] == true and cache["ip"] == nil
+          - >-
+            merge_maps(cache, ExtractPatterns(body, "^(Connection (closed|reset) by|Disconnected from) authenticating user (?P<user>.*) (?P<ip>\\S+) port (?P<port>\\d+) \\[preauth\\]$$"), "upsert") where cache["sshd"] == true and cache["ip"] == nil
+          - set(attributes["app.login.event"], "failed") where cache["ip"] != nil and attributes["app.login.event"] == nil
+          - set(attributes["app.login.event"], "closed") where cache["sshd"] == true and IsMatch(body, "^pam_unix\\(sshd:session\\)[:] session closed")
+          - set(attributes["client.address"], cache["ip"]) where cache["ip"] != nil
+          - set(attributes["client.port"], Int(cache["port"])) where cache["ip"] != nil
+          - set(attributes["user.name"], cache["user"]) where cache["ip"] != nil
+          - set(attributes["app.login.method"], cache["method"]) where cache["method"] != nil
+          - set(attributes["app.login.key_fingerprint"], cache["key"]) where cache["key"] != nil and cache["key"] != ""
+
+service:
+  pipelines:
+    logs/login:
+      receivers: [journald/login]
+      processors: [resource/login, transform/login]
+      exporters: [otlp_http/gateway]

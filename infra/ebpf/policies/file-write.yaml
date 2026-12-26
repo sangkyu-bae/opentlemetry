@@ -1,0 +1,27 @@
+# 실험 009 2단계: 계정, 권한 관련 파일에 쓰려고 할 때 감지한다 (읽기는 제외)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: file-write
+spec:
+  kprobes:
+    - call: security_file_permission
+      syscall: false
+      data:
+        - index: 0         # audit 세션 번호 (실험 010)
+          type: uint32
+          source: current_task
+          resolve: sessionid
+      args:
+        - index: 0
+          type: file     # 경로로 비교된다
+        - index: 1
+          type: int      # 2 = MAY_WRITE, 4 = MAY_READ
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: Prefix
+              values: ["/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/ssh/"]
+            - index: 1
+              operator: Equal
+              values: ["2"]

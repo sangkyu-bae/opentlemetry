@@ -1,0 +1,31 @@
+name: otel-lab-ebpf-vm
+
+# 실험 009: 진짜 VM 에서 eBPF 감지. 사전 조건: docker compose -f infra/docker-compose.yml up -d, /dev/kvm
+# 기동/검증/종료: python -I scripts/ebpf_lab.py vm-up | vm-check | vm-down
+services:
+  vm:
+    build:
+      context: ..
+      dockerfile: vm/Dockerfile
+    image: otel-lab/ebpf-vm
+    devices: ["/dev/kvm"]   # privileged 는 필요 없다. BPF 는 VM 의 커널에만 올라간다
+    mem_limit: 3g
+    volumes: ["keys:/keys"]
+    networks: [lab]
+
+  # 실험 010: 다른 IP 에서 접속하는 쪽
+  client:
+    image: otel-lab/ebpf-vm
+    init: true
+    entrypoint: ["sleep", "infinity"]
+    volumes: ["keys:/keys:ro"]
+    networks: [lab]
+    depends_on: [vm]
+
+volumes:
+  keys:
+
+networks:
+  lab:
+    name: otel-lab_default
+    external: true

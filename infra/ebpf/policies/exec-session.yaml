@@ -1,0 +1,20 @@
+# 실험 010: 로그인한 사용자가 실행한 명령에 커널의 audit 세션 번호를 붙인다.
+# 기본 process_exec 이벤트에는 이 값이 없다. 부모 프로세스가 먼저 끝나거나 sudo, su 를 거쳐도 번호는 바뀌지 않는다
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: exec-session
+spec:
+  kprobes:
+    - call: proc_exec_connector   # 실행이 끝난 직후 호출되어 새 프로그램의 이름과 인자가 들어 있다
+      syscall: false
+      data:
+        - index: 0
+          type: uint32
+          source: current_task
+          resolve: sessionid
+      selectors:
+        - matchData:
+            - index: 0
+              operator: NotEqual
+              values: ["4294967295"]   # 로그인 세션이 아닌 프로세스는 제외

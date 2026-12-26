@@ -1,0 +1,63 @@
+# 실험 009: Tetragon 의 JSON 로그를 읽어 기존 Collector 로 넘긴다. 컨테이너 실험과 VM 실험이 같이 쓴다.
+# 원본 JSON 은 로그 본문에 그대로 두고, 화면에서 바로 쓸 값만 attribute 로 꺼낸다.
+receivers:
+  file_log/tetragon:
+    include: [/var/log/tetragon/tetragon.log]
+    start_at: beginning   # 읽은 위치를 저장하지 않으므로 Collector 를 재시작하면 중복된다 (실험 007 에서 다룸)
+    operators:
+      - type: json_parser
+        parse_from: body
+        parse_to: attributes.raw
+        timestamp:
+          parse_from: attributes.raw.time
+          layout_type: gotime
+          layout: "2006-01-02T15:04:05.999999999Z07:00"
+
+processors:
+  resource:
+    attributes:
+      - {key: service.name, value: tetragon, action: upsert}
+      - {key: host.name, value: "${env:EBPF_HOST_NAME:-target-server}", action: upsert}
+  transform/tetragon:
+    error_mode: ignore   # 모르는 형태의 이벤트가 와도 버리지 않고 원본은 보낸다
+    log_statements:
+      - context: log
+        statements:
+          # 최상위 키가 이벤트 종류다: {"process_exec": {"process": {...}, "parent": {...}}, "time": ...}
+          - set(attributes["app.ebpf.event"], "process_exec") where attributes["raw"]["process_exec"] != nil
+          - set(attributes["app.ebpf.event"], "process_exit") where attributes["raw"]["process_exit"] != nil
+          - set(attributes["app.ebpf.event"], "process_kprobe") where attributes["raw"]["process_kprobe"] != nil
+          - set(cache["e"], attributes["raw"]["process_exec"]) where attributes["raw"]["process_exec"] != nil
+          - set(cache["e"], attributes["raw"]["process_exit"]) where attributes["raw"]["process_exit"] != nil
+          - set(cache["e"], attributes["raw"]["process_kprobe"]) where attributes["raw"]["process_kprobe"] != nil
+          - delete_key(attributes, "raw")
+          - set(attributes["process.executable.path"], cache["e"]["process"]["binary"]) where cache["e"] != nil
+          - set(attributes["app.ebpf.arguments"], cache["e"]["process"]["arguments"]) where cache["e"] != nil
+          - set(attributes["process.pid"], cache["e"]["process"]["pid"]) where cache["e"] != nil
+          - set(attributes["process.user.id"], cache["e"]["process"]["uid"]) where cache["e"] != nil
+          # 처음 로그인한 사용자. sudo, su 로 바뀌어도 유지된다 (4294967295 = 로그인 세션 아님)
+          - set(attributes["app.ebpf.login_uid"], cache["e"]["process"]["auid"]) where cache["e"] != nil
+          - set(attributes["container.id"], cache["e"]["process"]["docker"]) where cache["e"] != nil
+          - set(attributes["app.ebpf.parent"], cache["e"]["parent"]["binary"]) where cache["e"] != nil
+          # parent_exec_id = base64("노드:시작시각:부모 PID"). 부모 이름이 비어 있어도 PID 는 정확하다 (실험 009)
+          - set(cache["parent_id"], Split(Decode(cache["e"]["process"]["parent_exec_id"], "base64"), ":")) where cache["e"]["process"]["parent_exec_id"] != nil
+          - set(attributes["process.parent_pid"], Int(cache["parent_id"][2])) where cache["parent_id"] != nil
+          # 2단계: 정책이 감지한 커널 함수와 대상
+          - set(attributes["app.ebpf.policy"], cache["e"]["policy_name"]) where attributes["app.ebpf.event"] == "process_kprobe"
+          # 실험 010: 커널의 audit 세션 번호 (4294967295 = 로그인 세션 아님). 부팅 ID 를 붙여 재부팅 뒤의 같은 번호와 구분한다
+          - set(cache["session"], Int(cache["e"]["data"][0]["uint_arg"])) where attributes["app.ebpf.event"] == "process_kprobe"
+          - set(attributes["app.session.id"], Concat([Substring("${env:EBPF_BOOT_ID:-00000000}", 0, 8), String(cache["session"])], "-")) where cache["session"] != nil and cache["session"] != 4294967295
+          - set(attributes["destination.address"], cache["e"]["args"][0]["sock_arg"]["daddr"]) where attributes["app.ebpf.policy"] == "tcp-connect"
+          - set(attributes["destination.port"], cache["e"]["args"][0]["sock_arg"]["dport"]) where attributes["app.ebpf.policy"] == "tcp-connect"
+          - set(attributes["file.path"], cache["e"]["args"][0]["file_arg"]["path"]) where attributes["app.ebpf.policy"] == "file-write"
+
+exporters:
+  otlp_http/gateway:
+    endpoint: http://otel-collector:4318
+
+service:
+  pipelines:
+    logs:
+      receivers: [file_log/tetragon]
+      processors: [resource, transform/tetragon]
+      exporters: [otlp_http/gateway]

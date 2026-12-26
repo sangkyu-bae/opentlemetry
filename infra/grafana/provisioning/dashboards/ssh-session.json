@@ -1,0 +1,222 @@
+{
+  "uid": "ssh-session",
+  "title": "SSH 접속 추적 (실험 010)",
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "session",
+        "label": "세션",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "접속 (성공, 실패)",
+      "type": "table",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "instant",
+          "expr": "(max by (app_ssh_connection_id, client_address, user_name, app_login_event) (count_over_time({service_name=\"os-login\"} | app_login_event=\"accepted\" [$__range])) > bool 0) * on (app_ssh_connection_id) group_left (app_session_id) (max by (app_session_id, app_ssh_connection_id) (count_over_time({service_name=\"os-login\"} | app_login_event=\"session\" [$__range])) > bool 0)"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "instant",
+          "expr": "max by (client_address, user_name, app_login_event) (count_over_time({service_name=\"os-login\"} | app_login_event=\"failed\" [$__range]))"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "Value #A": true,
+              "Value #B": true,
+              "app_ssh_connection_id": true
+            },
+            "renameByName": {
+              "app_session_id": "세션",
+              "client_address": "IP",
+              "user_name": "계정",
+              "app_login_event": "결과",
+              "app_ebpf_arguments": "명령"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "세션"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "이 접속에서 한 일 보기",
+                    "url": "/d/ssh-session?var-session=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "title": "root 전환 (IP 와 이은 결과)",
+      "type": "table",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "instant",
+          "expr": "sum by (app_session_id, app_ebpf_arguments) (count_over_time({service_name=\"tetragon\"} | app_ebpf_policy=\"exec-session\" | process_executable_path=~\".*/(sudo|su)\" [$__range]))\n* on (app_session_id) group_left (app_ssh_connection_id) (max by (app_session_id, app_ssh_connection_id) (count_over_time({service_name=\"os-login\"} | app_login_event=\"session\" [$__range])) > bool 0)\n* on (app_ssh_connection_id) group_left (client_address, user_name) (max by (app_ssh_connection_id, client_address, user_name, app_login_event) (count_over_time({service_name=\"os-login\"} | app_login_event=\"accepted\" [$__range])) > bool 0)"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {}
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "Value #A": true,
+              "Value #B": true,
+              "app_ssh_connection_id": true
+            },
+            "renameByName": {
+              "app_session_id": "세션",
+              "client_address": "IP",
+              "user_name": "계정",
+              "app_login_event": "결과",
+              "app_ebpf_arguments": "명령"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "세션"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "이 접속에서 한 일 보기",
+                    "url": "/d/ssh-session?var-session=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "title": "이 접속에서 한 일: $session",
+      "type": "logs",
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 24,
+        "h": 15
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "options": {
+        "showTime": true,
+        "sortOrder": "Ascending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "range",
+          "direction": "forward",
+          "maxLines": 1000,
+          "expr": "{service_name=~\"os-login|tetragon\"} | app_session_id=\"$session\" | app_ebpf_parent !~ \".*(motd|run-parts|update-notifier|landscape|egrep).*\" | app_ebpf_arguments !~ \".*(motd|update-notifier).*\" | line_format `{{if eq .service_name \"os-login\"}}● {{__line__}}{{else}}uid={{.process_user_id}}  {{.app_ebpf_parent}} > {{.process_executable_path}} {{.app_ebpf_arguments}}{{if .file_path}}   ★WRITE {{.file_path}}{{end}}{{if .destination_port}}   ★CONNECT {{.destination_address}}:{{.destination_port}}{{end}}{{end}}`"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+# 실험 009 2단계: 프로세스가 밖으로 TCP 연결을 시도할 때 감지한다 (커널 함수 tcp_connect)
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tcp-connect
+spec:
+  kprobes:
+    - call: tcp_connect
+      syscall: false
+      data:
+        - index: 0         # audit 세션 번호 (실험 010)
+          type: uint32
+          source: current_task
+          resolve: sessionid
+      args:
+        - index: 0
+          type: sock
