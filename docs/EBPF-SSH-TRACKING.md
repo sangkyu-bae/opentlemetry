@@ -125,6 +125,8 @@ docker compose -f infra/ebpf/vm/docker-compose.yml exec client ssh -i /keys/id -
 python -I scripts/ebpf_lab.py vm-down
 ```
 
+단계별로 무엇을 치면 화면에 무엇이 나오는지는 [`TESTING-EBPF.md`](TESTING-EBPF.md)에 있다.
+
 자동 검증은 VM이 떠 있을 때 `python -I scripts/ebpf_lab.py vm-check`(실험 009)와 `ssh-check`(실험 010)로 한다.
 
 ## 7. 확인한 결과
