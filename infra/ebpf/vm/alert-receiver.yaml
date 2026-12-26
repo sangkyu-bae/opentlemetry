@@ -1,0 +1,35 @@
+# 실험 011: Grafana 알림(webhook)을 받아 Loki 에 남긴다. 알림이 실제로 도착했는지, 몇 번 왔는지 세기 위한 것이다.
+# 인증이 없으므로 docker 네트워크 밖으로 포트를 열지 않는다.
+receivers:
+  webhook_event:
+    endpoint: 0.0.0.0:8088
+    path: /alerts
+
+processors:
+  transform:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(resource.attributes["service.name"], "alert")
+          - set(cache["n"], ParseJSON(body))
+          - set(attributes["app.alert.status"], cache["n"]["status"])
+          - set(attributes["app.alert.name"], cache["n"]["commonLabels"]["alertname"])
+          - set(attributes["app.alert.summary"], cache["n"]["commonAnnotations"]["summary"])
+          - set(attributes["app.alert.fail_count"], cache["n"]["alerts"][0]["values"]["A"]) where cache["n"]["commonLabels"]["client_address"] != nil
+          - set(attributes["host.name"], cache["n"]["commonLabels"]["host_name"]) where cache["n"]["commonLabels"]["host_name"] != nil
+          - set(attributes["client.address"], cache["n"]["commonLabels"]["client_address"]) where cache["n"]["commonLabels"]["client_address"] != nil
+          - set(attributes["user.name"], cache["n"]["commonLabels"]["user_name"]) where cache["n"]["commonLabels"]["user_name"] != nil
+
+exporters:
+  otlp_http/gateway:
+    endpoint: http://otel-collector:4318
+  debug:   # Loki 가 멈춰도 알림이 남도록 컨테이너 로그에도 쓴다
+    verbosity: detailed
+
+service:
+  pipelines:
+    logs:
+      receivers: [webhook_event]
+      processors: [transform]
+      exporters: [otlp_http/gateway, debug]

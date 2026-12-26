@@ -23,7 +23,7 @@ VM에 직접 SSH로 접속해서 명령을 치고, 그 내용이 Grafana에 어�
 # 1. 관측 스택
 docker compose -f infra/docker-compose.yml up -d
 
-# 2. 대시보드를 처음 볼 때만: 이미 떠 있던 Grafana는 재시작해야 새 대시보드를 읽습니다
+# 2. 처음 한 번만: 이미 떠 있던 Grafana는 재시작해야 새 대시보드와 알림 규칙을 읽습니다
 docker compose -f infra/docker-compose.yml restart grafana
 
 # 3. 감시 대상 VM (이미지가 있으면 1~2분)
@@ -38,8 +38,9 @@ python -I scripts/ebpf_lab.py vm-up
 
 | 위치 | 패널 | 내용 |
 |---|---|---|
-| 왼쪽 위 | 접속 (성공, 실패) | 누가 어느 IP에서 접속했는지. `accepted`는 성공, `failed`는 실패 |
-| 오른쪽 위 | root 전환 | `sudo`, `su`를 실행한 IP와 명령 |
+| 맨 위 | 알림 | 자동으로 찾아낸 이상 접속과 감시 끊김 (실험 011) |
+| 왼쪽 가운데 | 접속 (성공, 실패) | 누가 어느 IP에서 접속했는지. `accepted`는 성공, `failed`는 실패 |
+| 오른쪽 가운데 | root 전환 | `sudo`, `su`를 실행한 IP와 명령 |
 | 아래 | 이 접속에서 한 일 | 위 표에서 **파란 세션 번호를 누르면** 그 접속의 활동이 나옴 |
 
 아래 패널의 한 줄은 이렇게 읽습니다.
@@ -137,6 +138,29 @@ docker compose -f infra/ebpf/vm/docker-compose.yml exec client hostname -i
 docker compose -f infra/ebpf/vm/docker-compose.yml exec vm hostname -i
 ```
 
+### 테스트 7. 여러 번 실패한 뒤 성공해서 알림 받기
+
+3번 실패한 다음 같은 곳에서 접속합니다.
+```powershell
+docker compose -f infra/ebpf/vm/docker-compose.yml exec client sh -c "for i in 1 2 3; do ssh -i /keys/id -o StrictHostKeyChecking=no root@vm true; done; ssh -i /keys/id -o StrictHostKeyChecking=no appuser@vm hostname"
+```
+
+- 터미널: `Permission denied`가 3번 나오고 `target-vm`이 나옵니다.
+- 화면: 15초 안에 "알림" 패널에 `<client의 IP> 에서 3번 실패한 뒤 appuser 계정으로 target-vm 접속에 성공`이 나옵니다. 실패 횟수는 최근 10분을 세므로 앞에서 한 테스트 1의 실패도 합쳐집니다.
+- 같은 IP에서 곧바로 다시 해도 알림은 또 오지 않습니다. 2분쯤 접속이 없어서 규칙이 꺼진 뒤에 다시 하면 옵니다.
+
+### 테스트 8. 감시를 꺼 보기
+
+VM에 접속해서 수집기를 멈춥니다. 공격자가 root를 얻으면 할 수 있는 일입니다.
+```bash
+sudo systemctl stop otelcol
+```
+
+화면: 이때부터 무엇을 해도 화면에 나오지 않습니다. 약 2분 뒤 "알림" 패널에 `target-vm 의 감시 로그가 2분 넘게 오지 않음`이 나옵니다. 확인했으면 다시 켭니다.
+```bash
+sudo systemctl start otelcol
+```
+
 ---
 
 ## 3. 쿼리로 찾아보기
@@ -174,6 +198,7 @@ VM이 떠 있을 때 실행합니다. 스크립트가 직접 접속해서 위와
 |---|---|---|
 | `python -I scripts/ebpf_lab.py vm-check` | 부모 프로세스, 종료, 네트워크, 파일, root 전환 (실험 009) | 7개 모두 ✅ |
 | `python -I scripts/ebpf_lab.py ssh-check` | 접속 IP와 명령 잇기, 동시 접속, 위조 방지 (실험 010) | 8개 모두 ✅ |
+| `python -I scripts/ebpf_lab.py alert-check` | 여러 번 실패한 뒤 성공한 IP만 알리는지 (실험 011, 약 1분) | 6개 모두 ✅ |
 
 자동 검증도 VM에 접속하므로 대시보드에 `m`으로 시작하는 표식이 붙은 명령과 `failed` 접속이 많이 생깁니다. 직접 테스트할 때와 섞이지 않게 따로 실행하세요.
 
@@ -186,7 +211,7 @@ python -I scripts/ebpf_lab.py vm-down    # VM과 SSH 키 삭제
 python -I scripts/ebpf_lab.py vm-up      # 새 VM. 끝내려면 실행하지 않음
 ```
 
-`vm-down`을 해도 이미 모은 로그는 Loki에 남습니다. VM은 메모리를 약 2.5GB 쓰므로 끝나면 내리세요.
+`vm-down`을 해도 이미 모은 로그는 Loki에 남습니다. VM을 내리면 "감시 로그가 끊김" 규칙이 최대 1시간 동안 켜져 있습니다. 실제로 끊긴 것이 맞고, 알림을 받는 컨테이너도 함께 내려가므로 무시하면 됩니다. VM은 메모리를 약 2.5GB 쓰므로 끝나면 내리세요.
 
 ---
 
@@ -201,5 +226,7 @@ python -I scripts/ebpf_lab.py vm-up      # 새 VM. 끝내려면 실행하지 않
 | "명령", "계정" 칸이 잘림 | 브라우저 창을 넓힘 |
 | `appuser`로 접속해도 `Permission denied`이고, 위에 `Identity file C:/Program Files/Git/keys/id not accessible`이 나옴 | Git Bash가 `/keys/id`를 Windows 경로로 바꾼 것. 명령 앞에 `MSYS_NO_PATHCONV=1`을 붙이거나 PowerShell에서 실행 |
 | 대시보드를 찾을 수 없다고 나옴 | Grafana가 새 대시보드를 읽지 않은 상태. `docker compose -f infra/docker-compose.yml restart grafana` |
+| 알림이 오지 않음 | `alert-check`가 규칙이 없다고 하면 Grafana를 재시작. 규칙이 있으면 Grafana의 Alerting → Alert rules → `서버 감시` 폴더에서 상태를 확인 |
+| 같은 알림이 두 번씩 옴 | 같은 규칙을 읽은 Grafana가 두 개 떠 있음 |
 | 여러 줄을 붙여 넣으면 `sudo su -` 뒤의 명령이 일부 실행되지 않음 | `sudo`가 뒤의 입력을 먼저 가져갈 수 있음. 한 줄씩 실행 |
 | `vm-up`이 4분 안에 끝나지 않음 | `docker compose -f infra/ebpf/vm/docker-compose.yml logs vm`으로 부팅 로그 확인 |

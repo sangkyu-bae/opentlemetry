@@ -22,6 +22,13 @@ services:
     networks: [lab]
     depends_on: [vm]
 
+  # 실험 011: Grafana 알림을 받는 곳
+  alert-receiver:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: ["./alert-receiver.yaml:/etc/otelcol/config.yaml:ro"]
+    networks: [lab]
+
 volumes:
   keys:
 

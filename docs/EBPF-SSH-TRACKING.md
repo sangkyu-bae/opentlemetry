@@ -41,7 +41,8 @@ flowchart LR
 | target-vm | 감시 대상 서버. Docker 컨테이너 안에서 도는 진짜 VM이라 커널이 따로 있다 | `infra/ebpf/vm/` |
 | Tetragon | 명령 실행, 네트워크 연결, 중요 파일 쓰기를 커널에서 감지한다 | `infra/ebpf/policies/` |
 | Collector (VM 안) | Tetragon 이벤트와 OS 로그를 읽어 필요한 값을 꺼내고 기존 Collector로 보낸다 | `infra/ebpf/collector.yaml`, `infra/ebpf/vm/login.yaml` |
-| Grafana 대시보드 | 접속 목록, root 전환 목록, 접속별 활동을 보여 준다 | `infra/grafana/provisioning/dashboards/ssh-session.json` |
+| Grafana 대시보드 | 알림, 접속 목록, root 전환 목록, 접속별 활동을 보여 준다 | `infra/grafana/provisioning/dashboards/ssh-session.json` |
+| Grafana 알림 규칙 | 여러 번 실패한 IP가 접속에 성공하거나 감시가 끊기면 알린다 ([실험 011](experiments/011-ssh-alert.md)) | `infra/grafana/provisioning/alerting/ssh.yaml` |
 | 검증 스크립트 | VM을 띄우고, 접속해서 여러 일을 해 본 뒤, Loki에 맞게 들어왔는지 판정한다 | `scripts/ebpf_lab.py` |
 
 VM을 쓰는 이유는 Docker Desktop의 컨테이너에서는 "누가 했는지"가 빠지기 때문이다. 같은 Tetragon이 VM에서는 정확했다.
@@ -86,13 +87,14 @@ Collector는 각 로그에 위의 두 값을 붙이기만 하고, 실제로 잇�
 
 ## 5. 화면에서 보는 것
 
-Grafana 대시보드 `SSH 접속 추적 (실험 010)`에는 패널이 세 개 있다.
+Grafana 대시보드 `SSH 접속 추적 (실험 010)`에는 패널이 네 개 있다.
 
-1. **접속 (성공, 실패)**: 누가 어느 IP에서 접속했거나 실패했는지
-2. **root 전환**: `sudo`, `su`를 실행한 IP, 계정, 명령
-3. **이 접속에서 한 일**: 위 표에서 세션을 누르면 그 접속의 활동이 시간순으로 나온다
+1. **알림**: 규칙이 찾아낸 이상 접속과 감시 끊김
+2. **접속 (성공, 실패)**: 누가 어느 IP에서 접속했거나 실패했는지
+3. **root 전환**: `sudo`, `su`를 실행한 IP, 계정, 명령
+4. **이 접속에서 한 일**: 위 표에서 세션을 누르면 그 접속의 활동이 시간순으로 나온다
 
-3번 패널의 실제 내용 (인자 일부 생략):
+4번 패널의 실제 내용 (인자 일부 생략):
 ```
 ● New session 21 of user appuser.
 uid=1000  /usr/sbin/sshd > /bin/bash -c "whoami; curl ..."
@@ -147,8 +149,8 @@ python -I scripts/ebpf_lab.py vm-down
 
 - **추적에서 벗어날 수 있다.** `systemd-run --user`는 일반 사용자도 쓸 수 있고, 이렇게 실행하면 명령은 기록되지만 어느 IP에서 했는지는 끊긴다.
 - **root는 기록을 위조할 수 있다.** 세션 번호를 바꾸거나 가짜 로그를 넣을 수 있다.
-- **자동으로 알려 주지 않는다.** 화면에서 볼 수만 있고 알림 규칙은 없다.
-- **비밀번호 로그인 실패는 표에 나오지 않는다.** 키 인증만 시험했다.
+- **알림이 사람에게 가지는 않는다.** 로컬 수신기까지만 보내고 대시보드에 표시한다. 메신저나 메일은 연결하지 않았다.
+- **비밀번호 로그인 실패는 표에도 알림에도 나오지 않는다.** 키 인증만 시험했다. 비밀번호를 대입하는 공격은 지금 규칙으로 잡지 못한다.
 - **파일을 읽은 것은 따로 감시하지 않는다.** `cat /etc/shadow`처럼 명령으로 드러나는 경우만 보인다.
 - **양이 많다.** 실험 009에서 접속 한 번에 이벤트 77건이 생겼고, 그중 51건은 로그인 안내문을 만드는 스크립트였다. 화면에서만 걸러 낸다.
 - **유실과 중복을 확인하지 않았다.** 부하가 크거나 Collector가 재시작할 때의 동작은 실험 007에서 다룬다.
