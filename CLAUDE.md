@@ -132,6 +132,7 @@ agent 모드는 콘솔에 traceId가 **찍히지 않는다**. 대신 Agent가 �
 
 실험별 재현 방법, 판정 기준, 수동 테스트 방법은 **`docs/TESTING.md`**에 정리했다.
 서비스까지 docker compose로 띄우는 방법은 **`docs/TESTING-COMPOSE.md`**에 있다.
+eBPF 서버 감시(실험 009, 010)를 VM에 직접 접속해서 테스트하는 방법은 **`docs/TESTING-EBPF.md`**에 있다.
 
 - 실행 방식은 두 가지다.
   - **로컬 JVM**: 하네스, bootRun. 실험과 모드 비교에 쓴다.
