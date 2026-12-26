@@ -1,0 +1,32 @@
+#!/bin/bash
+# VM 안에서 한 번 실행(cloud-init runcmd): Tetragon 과 Collector 를 systemd 서비스로 설치한다.
+set -euxo pipefail
+. /payload/env
+echo "${GATEWAY_IP} otel-collector" >> /etc/hosts
+
+tar -xzf /payload/tetragon.tar.gz -C /tmp
+cd /tmp/tetragon-v*/ && ./install.sh
+install -D -m 644 -t /etc/tetragon/tetragon.tp.d /payload/policies/*.yaml
+systemctl enable tetragon
+systemctl restart tetragon
+
+install -m 755 /payload/otelcol-contrib /usr/local/bin/otelcol-contrib
+install -D -m 644 /payload/collector.yaml /etc/otelcol/config.yaml
+install -D -m 644 /payload/login.yaml /etc/otelcol/login.yaml
+cat > /etc/systemd/system/otelcol.service <<'UNIT'
+[Unit]
+Description=OpenTelemetry Collector (ebpf lab)
+After=network-online.target tetragon.service
+Wants=network-online.target
+[Service]
+Environment=EBPF_HOST_NAME=target-vm
+# %b = 부팅 ID
+Environment=EBPF_BOOT_ID=%b
+ExecStart=/usr/local/bin/otelcol-contrib --config=/etc/otelcol/config.yaml --config=/etc/otelcol/login.yaml
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now otelcol
+touch /var/lib/ebpf-lab-ready

@@ -1,0 +1,57 @@
+name: otel-lab-ebpf
+
+# 실험 009: eBPF(Tetragon)로 target-server 의 이벤트를 감지해서 기존 스택(Loki/Grafana)으로 보낸다.
+# 사전 조건: docker compose -f infra/docker-compose.yml up -d
+# 기동/검증/종료: python -I scripts/ebpf_lab.py up | check | down
+#   (target-server 의 컨테이너 ID 를 알아야 Tetragon 필터를 만들 수 있어서 스크립트로 순서를 맞춘다)
+
+services:
+  target-server:
+    build: ./target
+    image: otel-lab/ebpf-target
+    hostname: target-server
+    init: true
+    command: ["sleep", "infinity"]
+    networks: [lab]
+
+  tetragon:
+    image: quay.io/cilium/tetragon:v1.8.0
+    # 커널에 BPF 프로그램을 올리고 호스트 PID 를 봐야 해서 필요하다 (Tetragon 공식 실행 방법). 로컬 실험 전용
+    privileged: true
+    pid: host
+    cgroup: host
+    # Docker Desktop 의 pid: host 는 최상위 PID 네임스페이스가 아니다. /proc 의 PID 와 eBPF 가 보는 PID 가 달라서,
+    # 기본 설정으로는 번호가 우연히 겹친 다른 프로세스가 부모로 기록된다 (실험 009).
+    # 그래서 PID 디렉터리를 뺀 procfs 만 보여줘서 기존 프로세스 목록을 읽지 못하게 한다 (kallsyms 등은 정책에 필요). 실제 리눅스 서버에서는 이 entrypoint 를 빼야 한다.
+    entrypoint: ["sh", "-c", "mkdir -p /miniproc && ln -sfn /proc/[!0-9]* /proc/1 /miniproc/ && exec /usr/bin/tetragon"]
+    environment:
+      TETRAGON_PROCFS: /miniproc
+      # 부모 정보를 기다리는 재시도 (기본 2초 x 15회 = 약 30초 지연). 여기서는 기다려도 채워지지 않으므로 줄인다
+      TETRAGON_EVENT_CACHE_RETRIES: "2"
+      TETRAGON_EVENT_CACHE_RETRY_DELAY: "1"
+      TETRAGON_EXPORT_FILENAME: /var/log/tetragon/tetragon.log
+      # 커널을 공유하는 다른 컨테이너의 명령어 인자가 저장되지 않게 대상만 내보낸다.
+      # TARGET_ID 가 비어 있으면 아무것도 내보내지 않는다 (fail closed)
+      TETRAGON_EXPORT_ALLOWLIST: '{"container_id":["^${TARGET_ID:-no-target}"]}'
+    volumes:
+      - /sys/kernel/btf/vmlinux:/var/lib/tetragon/btf:ro
+      - tetragon-log:/var/log/tetragon
+      - ./policies:/etc/tetragon/tetragon.tp.d:ro   # 2단계: 네트워크/파일 감시 정책
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    user: "0"   # Tetragon 로그 파일 권한이 600(root)
+    volumes:
+      - ./collector.yaml:/etc/otelcol/config.yaml:ro
+      - tetragon-log:/var/log/tetragon:ro
+    networks: [lab]
+    depends_on: [tetragon]
+
+volumes:
+  tetragon-log:
+
+networks:
+  lab:
+    name: otel-lab_default
+    external: true
