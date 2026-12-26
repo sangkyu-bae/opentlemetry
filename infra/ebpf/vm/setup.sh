@@ -27,6 +27,20 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 UNIT
+# 실험 011: 조용한 서버는 5분 가까이 이벤트가 없다. 30초마다 프로세스를 하나 실행해서 "조용함"과 "감시가 끊김"을 구분한다
+cat > /etc/systemd/system/ebpf-heartbeat.service <<'UNIT'
+[Service]
+Type=oneshot
+ExecStart=/bin/true ebpf-heartbeat
+UNIT
+cat > /etc/systemd/system/ebpf-heartbeat.timer <<'UNIT'
+[Timer]
+OnActiveSec=0
+OnUnitActiveSec=30s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl daemon-reload
-systemctl enable --now otelcol
+systemctl enable --now otelcol ebpf-heartbeat.timer
 touch /var/lib/ebpf-lab-ready

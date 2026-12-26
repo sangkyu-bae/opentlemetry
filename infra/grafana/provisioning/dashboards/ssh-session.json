@@ -22,12 +22,46 @@
   },
   "panels": [
     {
+      "id": 4,
+      "title": "알림",
+      "type": "logs",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 5
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true,
+        "enableLogDetails": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "range",
+          "direction": "backward",
+          "maxLines": 100,
+          "expr": "{service_name=\"alert\"} | app_alert_status=\"firing\" | line_format `{{.app_alert_summary}}`"
+        }
+      ]
+    },
+    {
       "id": 1,
       "title": "접속 (성공, 실패)",
       "type": "table",
       "gridPos": {
         "x": 0,
-        "y": 0,
+        "y": 5,
         "w": 12,
         "h": 9
       },
@@ -113,7 +147,7 @@
       "type": "table",
       "gridPos": {
         "x": 12,
-        "y": 0,
+        "y": 5,
         "w": 12,
         "h": 9
       },
@@ -190,7 +224,7 @@
       "type": "logs",
       "gridPos": {
         "x": 0,
-        "y": 9,
+        "y": 14,
         "w": 24,
         "h": 15
       },
@@ -214,7 +248,7 @@
           "queryType": "range",
           "direction": "forward",
           "maxLines": 1000,
-          "expr": "{service_name=~\"os-login|tetragon\"} | app_session_id=\"$session\" | app_ebpf_parent !~ \".*(motd|run-parts|update-notifier|landscape|egrep).*\" | app_ebpf_arguments !~ \".*(motd|update-notifier).*\" | line_format `{{if eq .service_name \"os-login\"}}● {{__line__}}{{else}}uid={{.process_user_id}}  {{.app_ebpf_parent}} > {{.process_executable_path}} {{.app_ebpf_arguments}}{{if .file_path}}   ★WRITE {{.file_path}}{{end}}{{if .destination_port}}   ★CONNECT {{.destination_address}}:{{.destination_port}}{{end}}{{end}}`"
+          "expr": "{service_name=~\"os-login|tetragon\"} | app_session_id=\"$session\" | (process_user_id != \"0\" or app_ebpf_parent !~ \"/usr/bin/(run-parts|egrep)|/etc/update-motd.d/.*|/usr/(lib|share)/update-notifier/.*|/usr/lib/ubuntu-release-upgrader/.*\") | line_format `{{if eq .service_name \"os-login\"}}● {{__line__}}{{else}}uid={{.process_user_id}}  {{.app_ebpf_parent}} > {{.process_executable_path}} {{.app_ebpf_arguments}}{{if .file_path}}   ★WRITE {{.file_path}}{{end}}{{if .destination_port}}   ★CONNECT {{.destination_address}}:{{.destination_port}}{{end}}{{end}}`"
         }
       ]
     }

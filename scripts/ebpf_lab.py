@@ -1,4 +1,4 @@
-"""실험 009, 010: eBPF(Tetragon) 이벤트와 sshd 로그가 Loki 까지 도착하는지 확인하는 스크립트 (stdlib only).
+"""실험 009, 010, 011: eBPF(Tetragon) 이벤트와 sshd 로그가 Loki 까지 도착하고 알림이 오는지 확인하는 스크립트 (stdlib only).
 
 사전 조건: docker compose -f infra/docker-compose.yml up -d
 
@@ -10,6 +10,7 @@
   python -I scripts/ebpf_lab.py vm-up      # 진짜 VM(KVM)에서 같은 실험. /dev/kvm 필요, 첫 빌드 때 약 700MB 다운로드
   python -I scripts/ebpf_lab.py vm-check   # SSH 로 접속해 명령, 네트워크, 파일, root 전환을 실행하고 Loki 에서 확인
   python -I scripts/ebpf_lab.py ssh-check  # 실험 010: 두 IP 에서 동시에 접속해 "어디서 온 누가 무엇을" 이 이어지는지 확인
+  python -I scripts/ebpf_lab.py alert-check  # 실험 011: 여러 번 실패한 IP 가 성공하면 알림이 오는지 확인 (약 1분)
   python -I scripts/ebpf_lab.py vm-down
 
 check 는 실행마다 고유한 표식(marker)을 명령어 인자에 넣고, Loki 에서 그 표식으로 찾는다.
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -33,6 +35,7 @@ COMPOSE = ["docker", "compose", "-f", str(ROOT / "infra/ebpf/docker-compose.yml"
 VM_COMPOSE = ["docker", "compose", "-f", str(ROOT / "infra/ebpf/vm/docker-compose.yml")]
 ROOT_PID_NS = "pid:[4026531836]"  # 커널이 정한 최상위 PID 네임스페이스 번호
 LOKI = "http://localhost:3100"
+GRAFANA = os.environ.get("GRAFANA_URL", "http://localhost:3000")
 BURST = 200
 WAIT_SEC = 40
 
@@ -370,9 +373,84 @@ def ssh_check() -> int:
     return 0 if all(ok for _, _, ok, _ in results) else 1
 
 
+ALERT_NET = "otel-lab-ebpf-alert"
+
+
+def alert_check() -> int:
+    rule = "ssh-fail-then-success"
+    try:
+        urllib.request.urlopen(f"{GRAFANA}/api/v1/provisioning/alert-rules/{rule}", timeout=5).close()
+    except OSError as e:
+        raise SystemExit(f"{GRAFANA} 에 알림 규칙이 없습니다 ({e}). docker compose -f infra/docker-compose.yml restart grafana 를 먼저 실행하세요.")
+
+    # 규칙은 IP 별로 10분 치를 센다. 전에 쓴 IP 가 다시 걸리지 않도록 실행마다 새 IP 를 고른다.
+    # internal 이라 게이트웨이가 없어서 VM 컨테이너의 기본 경로가 바뀌지 않는다
+    vm = run([*VM_COMPOSE, "ps", "-q", "vm"])
+    if not vm:
+        raise SystemExit("VM 이 없습니다. 먼저 vm-up 을 실행하세요.")
+    run(["docker", "network", "create", "--internal", "--subnet", "10.213.0.0/16", ALERT_NET], check=False)
+    run(["docker", "network", "connect", "--alias", "alert-vm", ALERT_NET, vm], check=False)
+    bad, good = (f"{' '.join(SSH)} {who}@alert-vm true" for who in ("root", "appuser"))
+    plans = {"attack": [bad] * 3 + [good], "fail": [bad] * 3, "ok": [good], "two": [bad] * 2 + [good], "reversed": [good] + [bad] * 3}
+    ips = {k: f"10.213.{random.randint(1, 254)}.{random.randint(2, 254)}" for k in plans}
+    start = time.time_ns() - 10**9
+
+    def client(name: str) -> None:
+        run(["docker", "run", "--rm", "--network", ALERT_NET, "--ip", ips[name], "-v", "otel-lab-ebpf-vm_keys:/keys:ro",
+             "--entrypoint", "sh", "otel-lab/ebpf-vm", "-c", "; ".join(plans[name])], check=False)
+
+    def alerts() -> dict[str, list]:
+        got = [x for x in loki_lines('{service_name="alert"} | app_alert_status="firing"', start)]
+        return {k: [x for x in got if x[1].get("client_address") == ip] for k, ip in ips.items()}
+
+    try:
+        threads = [threading.Thread(target=client, args=(k,)) for k in plans]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        sent = time.time()
+        while time.time() - sent < WAIT_SEC and not (alerts()["attack"] and alerts()["reversed"]):
+            time.sleep(1)
+        time.sleep(25)  # 규칙이 두 번 더 평가되는 동안 중복이나 잘못된 알림이 오는지 본다
+    finally:
+        run(["docker", "network", "disconnect", ALERT_NET, vm], check=False)
+        run(["docker", "network", "rm", ALERT_NET], check=False)
+
+    got = alerts()
+    logs = loki_lines('{service_name="os-login"} | app_login_event=~"accepted|failed"', start)
+    seen = {k: Counter(x[1]["app_login_event"] for x in logs if x[1].get("client_address") == ip) for k, ip in ips.items()}
+    accepted = {x[1]["client_address"]: x[0] for x in logs if x[1]["app_login_event"] == "accepted"}
+    with urllib.request.urlopen(f"{GRAFANA}/api/prometheus/grafana/api/v1/rules", timeout=10) as r:
+        firing = {a["labels"].get("client_address") for g in json.load(r)["data"]["groups"] for x in g["rules"] if x.get("uid") == rule
+                  for a in x.get("alerts", []) if a["state"].startswith("Alerting")}
+
+    first = got["attack"][0] if got["attack"] else (0, {}, "")
+    delay = f"성공한 지 {(first[0] - accepted.get(ips['attack'], 0)) / 1e9:.1f}초 뒤" if got["attack"] else "오지 않음"
+
+    def quiet(name: str, **want: int) -> bool:  # 접속 로그는 기대한 대로 있는데 알림은 없다
+        return dict(seen[name]) == want and not got[name]
+
+    results = [
+        ("A1", "3번 실패한 뒤 성공하면 알린다", first[1].get("app_alert_fail_count") == "3" and first[1].get("user_name") == "appuser"
+         and first[1].get("host_name") == "target-vm", f"{first[1].get('app_alert_summary')}, {delay}"),
+        ("A2", "실패만 하면 알리지 않는다", quiet("fail", failed=3), f"{dict(seen['fail'])}, 알림 {len(got['fail'])}건"),
+        ("A3", "성공만 하면 알리지 않는다 (다른 IP 의 실패와 섞이지 않는다)", quiet("ok", accepted=1), f"{dict(seen['ok'])}, 알림 {len(got['ok'])}건"),
+        ("A4", "2번 실패한 뒤 성공하면 알리지 않는다", quiet("two", failed=2, accepted=1), f"{dict(seen['two'])}, 알림 {len(got['two'])}건"),
+        ("A5", "조건에 계속 걸려 있어도 한 번만 알린다", len(got["attack"]) == 1 and ips["attack"] in firing,
+         f"알림 {len(got['attack'])}건, 규칙은 아직 {'켜져 있음' if ips['attack'] in firing else '꺼져 있음'}"),
+        ("A6", "(한계) 성공한 뒤 3번 실패해도 알린다", len(got["reversed"]) == 1, f"{dict(seen['reversed'])}, 알림 {len(got['reversed'])}건"),
+    ]
+    print(f"IP={ips}")
+    for key, what, ok, detail in results:
+        print(f"{'✅' if ok else '❌'} {key} {what} ({detail})")
+    if any(len(v) > 1 for v in got.values()):
+        print("같은 알림이 두 번 이상 왔습니다. 이 규칙을 읽은 Grafana 가 두 개 이상 떠 있는지 확인하세요.")
+    return 0 if all(ok for _, _, ok, _ in results) else 1
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    actions = {"up": up, "check": check, "down": down, "vm-up": vm_up, "vm-check": vm_check, "ssh-check": ssh_check, "vm-down": vm_down}
+    actions = {"up": up, "check": check, "down": down, "vm-up": vm_up, "vm-check": vm_check, "ssh-check": ssh_check,
+               "alert-check": alert_check, "vm-down": vm_down}
     if len(sys.argv) != 2 or sys.argv[1] not in actions:
         raise SystemExit(__doc__)
     sys.exit(actions[sys.argv[1]]())

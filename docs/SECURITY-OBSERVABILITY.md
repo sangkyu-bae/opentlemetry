@@ -26,7 +26,7 @@ flowchart LR
     ops & sec --> view["조회, 탐지, 경보"]
 ```
 
-지금 있는 것은 `애플리케이션 → Collector → 운영` 경로와, 실험용 `eBPF 서버 이벤트(프로세스, 네트워크, 파일)와 SSH 접속 로그 → Collector → Loki` 경로다. 업무 보안 이벤트, 보안 저장소, 경보는 아직 없다.
+지금 있는 것은 `애플리케이션 → Collector → 운영` 경로와, 실험용 `eBPF 서버 이벤트(프로세스, 네트워크, 파일)와 SSH 접속 로그 → Collector → Loki` 경로다. 실험용 알림 규칙도 두 개 있다(실험 011). 업무 보안 이벤트와 보안 저장소는 아직 없다.
 
 ### 왜 자동 계측만으로는 부족한가
 
@@ -62,6 +62,7 @@ flowchart LR
 | 008 | 같은 탐지 규칙을 Loki와 Elastic으로 만들면 무엇이 다른가? | Elasticsearch, Kibana | 후보 |
 | [009](experiments/009-ebpf-server-events.md) | 서버에서 일어난 일을 eBPF로 감지해서 화면까지 보낼 수 있는가? Java Agent가 못 보는 것을 볼 수 있는가? | Tetragon, VM | 완료 (OBI 비교는 남음) |
 | [010](experiments/010-ssh-session.md) | 어디서 접속한 누가 무엇을 했는지 한 화면에 이을 수 있는가? | 009의 VM, `journald` receiver | 완료 (앱 이벤트와 잇기는 남음) |
+| [011](experiments/011-ssh-alert.md) | 여러 번 실패한 IP가 접속에 성공하면 사람이 보지 않아도 알 수 있는가? | Grafana 알림 규칙, webhook 수신기 | 완료 (메신저 연결과 비밀번호 실패는 남음) |
 
 ### 007. 유실과 중복
 - 비교: 메모리 큐(기본) / `file_storage`를 붙인 디스크 큐
