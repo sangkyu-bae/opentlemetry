@@ -144,28 +144,34 @@ def up() -> None:
     rules()
 
 
-def rules() -> None:
-    api("POST", f"{KIBANA}/api/detection_engine/index", {})
-    package = f"{KIBANA}/api/fleet/epm/packages/security_detection_engine"  # 기본 제공 규칙 묶음
-    if api("GET", package)["item"]["status"] != "installed":
-        api("POST", package, {})
+def install_rules(wanted: dict[str, str]) -> int:
+    """기본 제공 룰을 설치한다(켜지는 않는다). 아직 설치하지 않은 룰의 수를 돌려준다."""
     # 설치 목록은 내부 API 라 Kibana 버전을 올리면 바뀔 수 있다 (9.5.9 에서 확인)
     base = f"{KIBANA}/internal/detection_engine/prebuilt_rules/installation"
     found, page = {}, 1
     while True:
         got = api("POST", f"{base}/_review", {"page": page, "per_page": 500, "fields": ["rule_id", "version"]}, version="1")["rules"]
-        found.update({x["rule_id"]: x for x in got})
+        found.update({x["rule_id"]: x["version"] for x in got})
         page += 1
         if len(got) < 500:
             break
-    todo = [{"rule_id": k, "version": found[k]["version"]} for k in PREBUILT if k in found]
+    todo = [{"rule_id": k, "version": found[k]} for k in wanted if k in found]
     if todo:
         api("POST", f"{base}/_perform", {"mode": "SPECIFIC_RULES", "rules": todo}, version="1")
+    return len(found) - len(todo)
+
+
+def rules() -> None:
+    api("POST", f"{KIBANA}/api/detection_engine/index", {})
+    package = f"{KIBANA}/api/fleet/epm/packages/security_detection_engine"  # 기본 제공 규칙 묶음
+    if api("GET", package)["item"]["status"] != "installed":
+        api("POST", package, {})
+    left = install_rules(PREBUILT)
     for rule_id in PREBUILT:
         api("PATCH", f"{KIBANA}/api/detection_engine/rules", {"rule_id": rule_id, "enabled": True}, version="2023-10-31")
     if not api("GET", f"{KIBANA}/api/detection_engine/rules?rule_id={CUSTOM['rule_id']}", version="2023-10-31", ok=(404,)):
         api("POST", f"{KIBANA}/api/detection_engine/rules", CUSTOM, version="2023-10-31")
-    print(f"아직 설치하지 않은 기본 규칙 {len(found) - len(todo)}개")
+    print(f"아직 설치하지 않은 기본 규칙 {left}개")
     print(f"탐지 규칙: 기본 제공 {len(PREBUILT)}개, 직접 만든 것 1개 켜짐")
 
 
@@ -340,7 +346,7 @@ def check() -> int:
 
 def down() -> None:
     settings()
-    run([*COMPOSE, "down", "-v"])
+    run([*COMPOSE, "--profile", "forward", "down", "-v"])  # 실험 012 의 전달 프로그램도 같이 내린다
     print("Elastic 컨테이너와 데이터를 삭제했습니다.")
 
 
