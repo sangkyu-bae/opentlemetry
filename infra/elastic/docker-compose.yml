@@ -1,0 +1,38 @@
+name: otel-lab-elastic
+
+# 실험 008: Loki + Grafana 와 비교할 Elastic Security. 비밀번호는 elastic-up 이 .env 에 만든다 (git 제외)
+# 기동/검증/종료: python -I scripts/elastic_lab.py up | check | down
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.9
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?python -I scripts/elastic_lab.py up 으로 띄우세요}
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"   # 로컬 docker 네트워크 안에서만 쓴다
+      xpack.license.self_generated.type: basic   # 무료로 되는 것만 비교한다
+      xpack.ml.enabled: "false"                  # 유료 기능이고 메모리를 쓴다
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    mem_limit: 2g
+    ports: ["127.0.0.1:9200:9200"]
+    volumes: ["data:/usr/share/elasticsearch/data"]
+    networks: [lab]
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:9.5.9
+    environment:
+      KIBANA_PASSWORD: ${KIBANA_PASSWORD}
+      KIBANA_ENCRYPTION_KEY: ${KIBANA_ENCRYPTION_KEY}
+      NODE_OPTIONS: --max-old-space-size=1024
+    mem_limit: 1536m
+    ports: ["127.0.0.1:5601:5601"]
+    volumes: ["./kibana.yml:/usr/share/kibana/config/kibana.yml:ro"]
+    networks: [lab]
+
+volumes:
+  data:
+
+networks:
+  lab:
+    name: otel-lab_default
+    external: true
