@@ -38,6 +38,8 @@ services:
       ES_URL: http://elasticsearch:9200
       ES_API_KEY: ${FORWARDER_API_KEY:-}   # 알림과 로그 읽기, 전달 위치 저장만 할 수 있는 키
       TARGET_URL: http://upstream:8099/alerts
+      # 이 대역은 자동 차단하지 않는다. 로드밸런서나 옆 서버를 막으면 서비스가 끊긴다. 사무실의 공인 IP 도 여기에 더한다
+      NEVER_BLOCK: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,::1/128,fc00::/7,fe80::/10
     volumes: ["./forwarder:/app:ro"]
     mem_limit: 128m
     restart: on-failure
