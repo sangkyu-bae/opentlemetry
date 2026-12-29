@@ -64,6 +64,7 @@ flowchart LR
 | [010](experiments/010-ssh-session.md) | 어디서 접속한 누가 무엇을 했는지 한 화면에 이을 수 있는가? | 009의 VM, `journald` receiver | 완료 (앱 이벤트와 잇기는 남음) |
 | [011](experiments/011-ssh-alert.md) | 여러 번 실패한 IP가 접속에 성공하면 사람이 보지 않아도 알 수 있는가? | Grafana 알림 규칙, webhook 수신기 | 완료 (메신저 연결과 비밀번호 실패 횟수 세기는 남음) |
 | [012](experiments/012-realtime-forward.md) | Elastic 룰로 탐지한 것을 윗단까지 빠짐없이, 몇 초 만에 넘길 수 있는가? | 탐지 룰, 전달 프로그램, FIM 연동 | 완료 (실제 윗단 연결은 남음) |
+| [013](experiments/013-rule-coverage.md) | 빠져 있던 공격(외부 SSH 시도, 유출, 커널 모듈, 터널, 스캔)도 잡을 수 있는가? 잘못 울리는 룰은? | 기본 룰 7개, 직접 만든 룰 3개 | 완료 |
 
 ### 007. 유실과 중복
 - 비교: 메모리 큐(기본) / `file_storage`를 붙인 디스크 큐
