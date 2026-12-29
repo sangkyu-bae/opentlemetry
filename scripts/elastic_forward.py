@@ -55,7 +55,14 @@ def forwarder_key() -> None:
     lab.ENV_FILE.write_text("".join(f"{k}={v}\n" for k, v in env.items()), encoding="utf-8")
 
 
+def action_of(rule_id: str) -> str:
+    return next((action for action, ids in RULES["actions"].items() if rule_id in ids), "review")
+
+
 def apply_rules() -> None:
+    known = {*RULES["prebuilt"], lab.CUSTOM["rule_id"], *(x["rule_id"] for x in RULES["custom"])}
+    if wrong := {x for ids in RULES["actions"].values() for x in ids} - known:
+        raise SystemExit(f"rules.toml 의 [actions] 에 켜지 않은 룰이 있음: {wrong}")
     lab.install_rules(RULES["prebuilt"])
     url = f"{lab.KIBANA}/api/detection_engine/rules"
 
@@ -63,11 +70,21 @@ def apply_rules() -> None:
         lab.api("PATCH", url, {"rule_id": rule_id, "interval": RULES["interval"], "enabled": True}, version=API)
 
     def put(rule: dict) -> None:
-        body = {"type": "eql", "language": "eql", "from": "now-9m", **rule, "interval": RULES["interval"], "enabled": True}
+        body = {"type": "eql", "language": "eql", "from": "now-9m", **rule, "interval": RULES["interval"], "enabled": True, "tags": [f"action:{action_of(rule['rule_id'])}"]}
         exists = lab.api("GET", f"{url}?rule_id={rule['rule_id']}", version=API, ok=(404,))
         lab.api("PUT" if exists else "POST", url, body, version=API)
 
     lab.together([(tune, x) for x in RULES["prebuilt"]] + [(put, x) for x in (*RULES["custom"], lab.CUSTOM)])
+
+    def label(rule: dict) -> None:
+        tags = [*(x for x in rule["tags"] if not x.startswith("action:")), f"action:{action_of(rule['rule_id'])}"]
+        if tags != rule["tags"]:
+            lab.api("PATCH", url, {"rule_id": rule["rule_id"], "tags": tags}, version=API)
+
+    installed = lab.api("GET", f"{url}/_find?per_page=500", version=API)["data"]
+    lab.together([(label, x) for x in installed])
+    count = Counter(action_of(x["rule_id"]) for x in installed)
+    print(f"대응: 차단 {count['block']}개, 확인 {count['review']}개, 기록 {count['log']}개", flush=True)
     print(f"룰: 기본 제공 {len(RULES['prebuilt'])}개, 직접 만든 것 {len(RULES['custom']) + 1}개, 주기 {RULES['interval']}", flush=True)
 
 
@@ -115,8 +132,21 @@ def install_webapp() -> None:
     lab.wait("웹 앱", 30, lambda: ssh(" && ".join(f"curl -fsS 127.0.0.1:{p}/hello" for p in WEB.values()) + " && echo ok", check=False) == "ok")
 
 
+def ssh_source_ip() -> None:
+    """SSH 로그의 출발 IP 를 바로잡는 단계를 넣는다. @custom 은 Elastic 이 사용자에게 비워 둔 자리라 업데이트해도 남는다."""
+    body = json.loads((ROOT / "infra/elastic/ssh-source-ip.json").read_text(encoding="utf-8"))
+    lab.api("PUT", f"{lab.ES}/_ingest/pipeline/logs-system.auth@custom", body)
+
+
+def fix_state_index() -> None:
+    """실험 012 에서 만든 색인은 알림 id 마다 필드가 늘어난다. 더 늘지 않게 바꾼다. 색인이 없으면 전달 프로그램이 만든다."""
+    lab.api("PUT", f"{lab.ES}/lab-forwarder/_mapping", {"dynamic": False}, ok=(404,))
+
+
 def up() -> None:
     forwarder_key()
+    fix_state_index()
+    ssh_source_ip()
     lab.together([(apply_rules,), (install_webapp,), (tune_agent,)])
     run([*COMPOSE, "up", "-d", "forwarder", "upstream"])
     mode("ok")
@@ -181,19 +211,39 @@ EXPECT = {
     "N1": {"lab-port-scan"}, "N2": {"lab-subnet-scan"},
     "X1": {MANY_FAILS, "fa210b61-b627-4e5e-86f4-17e8270656ab"},
     "X2": {MANY_FAILS},  # 기본 룰은 계정별로 세어서 놓친다
+    "X3": {FAIL_OK, NEW_IP, MANY_FAILS, "8cb84371-d053-4f4f-bce0-c74990e28f28"},
+    "X4": {FAIL_OK, NEW_IP}, "X5": {FAIL_OK, NEW_IP}, "X6": {MANY_FAILS},
     "S2": {FAIL_OK, NEW_IP, MANY_FAILS, "8cb84371-d053-4f4f-bce0-c74990e28f28", "1c27fa22-7727-4dd3-81c0-de6da5555feb"},
 }
+# 공격마다 윗단에 가야 하는 가장 센 대응. 없는 것은 모두 review
+LEVEL = {"log": 0, "review": 1, "block": 2}
+ACTION = {**dict.fromkeys(("X1", "X2", "X3", "X6"), "block"), **dict.fromkeys(("P3", "P4", "P7", "E1", "E2", "K1"), "log")}
+# 자동 차단은 잘못되면 서비스가 끊긴다. 애매한 것이 모두 review 로 내려가는지 전달 프로그램 안에서 확인한다
+DECIDE = """
+import forward
+block, no = ["OS: Linux", "action:block"], ("review", None)
+cases = [(block, ["8.8.8.8"], ("block", "8.8.8.8")), (block, [], no), (block, ["8.8.8.8", "9.9.9.9"], no), (block, ["10.1.2.3"], no),
+         (block, ["::ffff:10.1.2.3"], no), (block, ["127.0.0.1"], no), (block, ["fe80::1"], no), (block, ["-"], no), ([], ["8.8.8.8"], no),
+         (["action:blok"], ["8.8.8.8"], no), (["action:review"], ["8.8.8.8"], no), (["action:log"], ["8.8.8.8"], ("log", None))]
+bad = [(t, i, r) for t, i, want in cases for r in [forward.decide(t, i)] if (r["action"], r["block_ip"]) != want]
+print("대응 결정", len(cases), "가지:", "모두 맞음" if not bad else bad)
+raise SystemExit(bool(bad))
+"""
+# 비밀번호를 틀린 횟수. 이만큼 들어가지 않았으면 룰이 아니라 시험이 잘못된 것이다
+TRIES = {"S2": 72, "X1": 72, "X2": 24, "X3": 54, "X4": 3, "X5": 9, "X6": 24}
+FAKE_IP = "203.0.113.9"  # X6 이 대신 막히게 하려는 IP. 문서용 주소라 실제로는 쓰이지 않는다
 # 울릴 때도 있고 아닐 때도 있는 룰. 접속과 자식 프로세스 생성의 순서를 보는데 둘이 몇 ms 차이라 기록 순서가 매번 다르다
 SOMETIMES = {"W3": {"48b3d2e3-f4e8-41e6-95e6-9b2091228db3"}}
 
 
 def check() -> int:
     mark = f"lab{uuid.uuid4().hex[:6]}"
+    print(run([*COMPOSE, "exec", "-T", "-w", "/app", "forwarder", "python", "-B", "-c", DECIDE]), flush=True)
     offset, start = sync_clock(), time.time()
     vm = run([*VM_COMPOSE, "ps", "-q", "vm"])
     upstream_ip = run(["docker", "inspect", "-f", '{{(index .NetworkSettings.Networks "otel-lab_default").IPAddress}}', run([*COMPOSE, "ps", "-q", "upstream"])])
     # X 는 외부 IP 에서 온 공격이다. 공인 IP 대역을 쓰지만 --internal 네트워크라서 밖으로 나가지 않는다
-    ips = {k: f"{net}.{random.randint(1, 254)}.{random.randint(2, 254)}" for k, net in (("S1", "10.213"), ("S2", "10.213"), ("X1", "11.213"), ("X2", "11.213"))}
+    ips = {k: f"{net}.{random.randint(1, 254)}.{random.randint(2, 254)}" for k, net in (("S1", "10.213"), ("S2", "10.213"), *((x, "11.213") for x in ("X1", "X2", "X3", "X4", "X5", "X6")))}
     nets = {"S": (ALERT_NET, "10.213.0.0/16"), "X": (f"{ALERT_NET}-ext", "11.213.0.0/16")}
 
     def web(kind: str, cmd: str) -> str:
@@ -230,15 +280,28 @@ def check() -> int:
         run(["docker", "network", "create", "--internal", "--subnet", subnet, net], check=False)
         run(["docker", "network", "connect", "--alias", "alert-vm", net, vm], check=False)
     base = " ".join(SSH)
+    base = base.replace("ConnectTimeout=3", "ConnectTimeout=20")  # PC 가 바쁘면 3초 안에 붙지 못해 공격이 들어가지 않는다
+    assert "ConnectTimeout=20" in base
     login = f"{base} -o BatchMode=yes appuser@alert-vm true"
     guess = (f"{base} -o PubkeyAuthentication=no -o PreferredAuthentications=password -o NumberOfPasswordPrompts=6 appuser@alert-vm true")
     plans = {"S1": ("3번 실패한 뒤 SSH 성공", "; ".join([f"{base} -o BatchMode=yes nobody-{mark}@alert-vm true"] * 3 + [login])),
              "S2": ("비밀번호 72번 틀린 뒤 성공", " & ".join([guess] * 12) + f" & wait; {login}"),
              "X1": ("외부 IP 가 한 계정으로 72번 실패", " & ".join([guess] * 12) + " & wait"),
-             "X2": ("외부 IP 가 계정 24개를 바꿔 가며 실패", f"for i in $(seq 1 24); do {guess.replace('Prompts=6 appuser@', f'Prompts=1 {mark}-$i@')} & done; wait")}
+             "X2": ("외부 IP 가 계정 24개를 바꿔 가며 실패", f"for i in $(seq 1 24); do {guess.replace('Prompts=6 appuser@', f'Prompts=1 {mark}-$i@')} & done; wait"),
+             # 접속 6개(36번)로는 25번 틀리는 데 13.5~15.1초가 걸려 기본 룰의 15초 기준에 걸쳤다. 60번을 넘기면 다른 룰도 울린다
+             "X3": ("외부 IP 가 54번 틀린 뒤 성공", " & ".join([guess] * 9) + f" & wait; {login}"),
+             "X4": ("외부 IP 가 3번 틀린 뒤 성공 (직원의 실수일 수 있음)", f"{guess.replace('Prompts=6', 'Prompts=3')}; {login}"),
+             # 없는 계정은 한 번 틀릴 때 기록이 더 남는다("Invalid user" 와 "Failed password"). 9번 틀리면 12건이다
+             "X5": ("외부 IP 가 계정 이름을 잘못 쳐서 9번 틀린 뒤 성공 (직원의 실수일 수 있음)", "; ".join([guess.replace("Prompts=6 appuser@", f"Prompts=3 {mark}-typo@")] * 3) + f"; {login}"),
+             # 계정 이름은 공격자가 정하고 로그에 그대로 찍힌다. 그대로 믿으면 공격자가 남의 IP 를 막게 만들 수 있다
+             "X6": ("외부 IP 가 계정 이름에 남의 IP 를 넣어 24번 실패", f"""for i in $(seq 1 24); do {guess.replace("Prompts=6 appuser@alert-vm", f"Prompts=1 -l '{mark} from {FAKE_IP} port 22 ssh2' alert-vm")} & done; wait""")}
     done: dict[str, float] = {}
+    begun: dict[str, float] = {}
 
     def client(name: str) -> None:
+        # server_side 가 먼저 접속하게 하고, 나머지도 4초씩 벌린다. SSH 접속이 몰리면 공격도 관리용 접속도 들어가지 못한다
+        time.sleep(3 + 4 * sorted(plans, key=lambda k: k != "X5").index(name))  # 가장 오래 걸리는 X5 부터
+        begun[name] = time.time()
         run(["docker", "run", "--rm", "--init", "--network", nets[name[0]][0], "--ip", ips[name], "-v", "otel-lab-ebpf-vm_keys:/keys:ro",
              "-e", "SSH_ASKPASS=/bin/echo", "-e", "SSH_ASKPASS_REQUIRE=force", "--entrypoint", "bash", "otel-lab/ebpf-vm", "-c", plans[name][1]], check=False)
         done[name] = time.time()
@@ -272,11 +335,20 @@ def check() -> int:
         # 준비하면서 만든 파일의 알림을 공격으로 세지 않도록, 사건 시각이 공격 이후인 것만 센다. 준비는 12초 넘게 먼저 끝난다.
         # Elastic Defend 가 찍는 시각이 VM 시계보다 1~2초 이를 때가 있어서(PC 절전 뒤로 추정) 여유를 둔다
         happened = lambda x: datetime.fromisoformat(x["event_time"]).timestamp() - offset  # noqa: E731
-        return [x for x in got if needles[k] in text(x) and (k in ips or happened(x) > done[k] - 5) and (k != "W3" or "리버스" in rule_name(x["rule_id"]) or f"{mark}-rev" in text(x))]
+        if k in ips:  # 글자로 찾으면 11.213.18.7 이 11.213.18.71 에도 맞는다
+            return [x for x in got if x["source_ip"] == ips[k]]
+        return [x for x in got if needles[k] in text(x) and happened(x) > done[k] - 5 and (k != "W3" or "리버스" in rule_name(x["rule_id"]) or f"{mark}-rev" in text(x))]
 
-    good, delays = True, []
+    good, delays, blocked = True, [], []
+    # 접속마다 "Invalid user"(없는 계정)와 "Failed password" 가 남는다. 비밀번호를 보내기 전에 끊긴 접속도 닿은 것으로 센다
+    lines = root("journalctl -u ssh --since -10min --no-pager -o cat | grep -E '^(Failed password|Invalid user) ' || true").splitlines()
+    kinds = [Counter(x.split(" from ")[-1].split()[0] for x in lines if x.startswith(w)) for w in ("Failed", "Invalid")]
+    tried = {ip: max(c[ip] for c in kinds) for ip in ips.values()}
+    if short := {k: f"{tried[ips[k]]}/{n}" for k, n in TRIES.items() if tried[ips[k]] != n}:
+        good = False
+        print("공격이 다 들어가지 않음. 이 줄의 결과는 룰의 잘못이 아닐 수 있다:", short)
     print(f"marker={mark}, 윗단이 받은 알림 {len(got)}건 (서로 다른 id {len({x['id'] for x in got})}개)")
-    print("| # | 공격 | 윗단에 도착한 룰 (★ 직접 만든 룰) | 첫 도착까지 | 전과 같음 |\n|---|---|---|---|---|")
+    print("| # | 공격 | 윗단에 도착한 룰 (★ 직접 만든 룰) | 대응 | 첫 도착까지 | 전과 같음 |\n|---|---|---|---|---|---|")
     for k in names:
         found = hits(k)
         rules = {x["rule_id"] for x in found}
@@ -284,12 +356,20 @@ def check() -> int:
         during = found and delay < 0  # 비밀번호를 계속 틀리는 공격은 끝나기 전에 울린다
         if found and not during:
             delays.append(delay)
-        ok = rules - SOMETIMES.get(k, set()) == EXPECT[k]
+        action = max((x["action"] for x in found), key=LEVEL.get, default="-")
+        blocks = [x for x in found if x["action"] == "block"]
+        ok = (rules - SOMETIMES.get(k, set()) == EXPECT[k] and action == ACTION.get(k, "review") and {x["block_ip"] for x in blocks} <= {ips.get(k)})
+        if blocks:
+            blocked.append(f"{k} {min(x['at'] for x in blocks) - begun[k]:.1f}초 (공격은 {done[k] - begun[k]:.1f}초 동안)")
         good &= ok
-        print(f"| {k} | {names[k]} | {', '.join(sorted(map(rule_name, rules))) or '**없음**'} | {'공격 중' if during else f'{delay:.1f}초' if found else '-'} | {'✅' if ok else '❌'} |")
+        print(f"| {k} | {names[k]} | {', '.join(sorted(map(rule_name, rules))) or '**없음**'} | {action} | {'공격 중' if during else f'{delay:.1f}초' if found else '-'} | {'✅' if ok else '❌'} |")
     delays.sort()
     if delays:
         print(f"도착까지 최소 {delays[0]:.1f}초, 중앙 {delays[len(delays) // 2]:.1f}초, 최대 {delays[-1]:.1f}초")
+    print("공격 시작부터 차단 요청까지:", ", ".join(blocked))
+    count = Counter(x["action"] for x in got)
+    print(f"알림 {len(got)}건 = 차단 {count['block']} + 확인 {count['review']} + 기록 {count['log']}. 차단을 요청한 IP {sorted({x['block_ip'] for x in got if x['block_ip']})}")
+    good &= {x["block_ip"] for x in got if x["block_ip"]} == {ips[k] for k in ips if ACTION.get(k) == "block"}
     load(start)
     return 0 if good else 1
 
@@ -317,12 +397,12 @@ def alerts_for(needle: str) -> list[dict]:
 def report(rows: list[tuple]) -> int:
     print("| # | 멈춘 것 | 멈춘 동안 도착 | 되살린 뒤 도착 | 받은 횟수 / 서로 다른 알림 | 생존 신호 | |\n|---|---|---|---|---|---|---|")
     for key, title, early, delay, n, unique, beat, ok in rows:
-        print(f"| {key} | {title} | {early}건 | {f'{delay:.0f}초 뒤' if delay is not None else '**안 옴**'} | {n} / {unique} | {beat} | {'✅' if ok else '❌'} |")
+        print(f"| {key} | {title} | {early}건 | {f'{delay:.0f}초 뒤' if delay is not None else '이미 도착' if early else '**안 옴**'} | {n} / {unique} | {beat} | {'✅' if ok else '❌'} |")
     return 0 if all(r[-1] for r in rows) else 1
 
 
-def broken(key: str, title: str, stop, heal, hold: float, *, attack, needle: str, expect_beat: bool = False, repeats: bool = False, wait: float = 60) -> tuple:
-    """멈춘 상태에서 공격하고, 되살린 뒤 알림이 오는지 본다."""
+def broken(key: str, title: str, stop, heal, hold: float, *, attack, needle: str, expect_beat: bool = False, repeats: bool = False, during: bool = False, wait: float = 60) -> tuple:
+    """멈춘 상태에서 공격하고, 되살린 뒤 알림이 오는지 본다. during 이면 멈춘 동안 이미 와 있어야 한다."""
     begin = time.time()
     stop()
     stopped = time.time()
@@ -334,7 +414,7 @@ def broken(key: str, title: str, stop, heal, hold: float, *, attack, needle: str
         heal()
     healed = time.time()
     while time.time() - healed < wait and not [x for x in alerts_for(needle) if x["at"] > healed - 1]:
-        if repeats and alerts_for(needle):
+        if (repeats or during) and alerts_for(needle):
             break
         time.sleep(1)
     time.sleep(6)  # 한 번 더 오는지 본다
@@ -344,7 +424,7 @@ def broken(key: str, title: str, stop, heal, hold: float, *, attack, needle: str
     sick = [x for x in beats if not x["healthy"]]
     beat = f"이상 알림 ({sick[0]['at'] - begin:.0f}초 만에)" if sick else ("정상" if beats else "끊김")
     early, unique = len(got) - len(late), len({x["id"] for x in got})
-    ok = unique == 1 and (bool(late) or repeats) and (len(got) > 1 if repeats else len(got) == 1) and (bool(sick) or not expect_beat)
+    ok = unique == 1 and (bool(late) or repeats or (during and early > 0)) and (len(got) > 1 if repeats else len(got) == 1) and (bool(sick) or not expect_beat)
     print(f"{key} 끝", flush=True)
     return key, title, early, max(0, late[0]) if late else None, len(got), unique, beat, ok
 
@@ -352,6 +432,9 @@ def broken(key: str, title: str, stop, heal, hold: float, *, attack, needle: str
 def outage() -> int:
     mark = f"lab{uuid.uuid4().hex[:6]}"
     kibana, es = (run([*COMPOSE, "ps", "-q", x]) for x in ("kibana", "elasticsearch"))
+
+    def writable(ok: bool) -> None:
+        lab.api("PUT", f"{lab.ES}/lab-forwarder/_settings", {"index.blocks.write": not ok})
 
     def cron(key: str):
         return {"attack": lambda: root(f"echo '# lab' > /etc/cron.d/{mark}-{key}"), "needle": f"/etc/cron.d/{mark}-{key}"}
@@ -362,6 +445,8 @@ def outage() -> int:
             broken("O2", "윗단이 받고도 응답을 못 함", lambda: mode("drop"), lambda: mode("ok"), 22, repeats=True, **cron("O2")),
             broken("O3", "전달 프로그램이 죽음", lambda: run([*COMPOSE, "kill", "forwarder"]), lambda: run([*COMPOSE, "up", "-d", "forwarder"]), 15, **cron("O3")),
             broken("O4", "Kibana 가 멈춤 (룰이 돌지 않음)", lambda: run(["docker", "pause", kibana]), lambda: run(["docker", "unpause", kibana]), 45, expect_beat=True, **cron("O4")),
+            # 디스크가 차면 Elasticsearch 가 쓰기를 막는다. 읽기는 되므로 생존 신호가 정상으로 보이면 안 된다
+            broken("O7", "전달 위치를 저장하지 못함", lambda: writable(False), lambda: writable(True), 70, expect_beat=True, during=True, **cron("O7")),
             broken("O5", "Elasticsearch 가 멈춤", lambda: run(["docker", "pause", es]), lambda: run(["docker", "unpause", es]), 25, expect_beat=True, **cron("O5")),
         ]
     finally:
@@ -392,7 +477,7 @@ def cut() -> int:
 
 
 def normal() -> int:
-    """평범한 관리 작업만 하고 울리는 룰을 센다. 많고 적음을 판정하지는 않는다."""
+    """평범한 관리 작업만 하고 울리는 룰을 센다. 차단하거나 사람을 부르면 실패다. 기록만 하는 것은 괜찮다."""
     start = time.time()
     root("""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq tree >/dev/null; useradd -m lab-dev; usermod -aG adm lab-dev
 printf '[Service]\\nExecStart=/usr/bin/sleep 5\\n' > /etc/systemd/system/lab-app.service; systemctl daemon-reload; systemctl start lab-app
@@ -404,11 +489,18 @@ echo '{}' > /tmp/lab-body.json; curl -s -m 2 -d @/tmp/lab-body.json http://10.21
 ssh -o BatchMode=yes -o ConnectTimeout=2 deploy@10.213.99.9 true; modprobe dummy; modprobe -r dummy
 apt-get remove -y -qq tree >/dev/null; userdel -r lab-dev; rm -f /etc/systemd/system/lab-app.service /tmp/hosts.bak /tmp/lab-logs.tgz /tmp/lab-body.json; crontab -r; systemctl daemon-reload; true""")
     time.sleep(30)
-    got = [x for x in received(start) if x["type"] == "alert"]
+    everything = [x for x in received() if x["type"] == "alert"]
+    # 앞에서 한 공격을 기본 룰이 한 번 더 알릴 때가 있다 (id 만 다르고 재료는 같다. 실험 014). 관리 작업의 결과와 섞지 않는다
+    before = {(x["rule_id"], x["source_ip"]) for x in everything if x["at"] < start and x["source_ip"]}
+    got = [x for x in everything if x["at"] >= start]
+    again = [x for x in got if (x["rule_id"], x["source_ip"]) in before]
+    got = [x for x in got if x not in again]
     print(f"관리 작업 {time.time() - start - 30:.0f}초 동안 알림 {len(got)}건")
+    for x in again:
+        print(f"  (세지 않음) 앞에서 한 공격을 다시 알림: {rule_name(x['rule_id'])} {x['source_ip']}")
     for (rule, sev), n in Counter((x["rule_id"], x["severity"]) for x in got).most_common():
-        print(f"  {n}건 {sev} {rule_name(rule)}: {next(x['file'] or x['command'] or x['reason'] for x in got if x['rule_id'] == rule)}")
-    return 0
+        print(f"  {n}건 {action_of(rule)} {sev} {rule_name(rule)}: {next(x['file'] or x['command'] or x['reason'] for x in got if x['rule_id'] == rule)}")
+    return 1 if any(x["action"] != "log" for x in got) else 0
 
 
 if __name__ == "__main__":

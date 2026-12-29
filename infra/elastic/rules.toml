@@ -1,6 +1,22 @@
 # 실험 012, 013 에서 켜는 탐지 룰. 적용: python -I scripts/elastic_forward.py up
 interval = "10s"   # 기본 제공 룰은 5분이다
 
+# ── 대응 구분 (실험 014): 룰 태그 action:block / action:review / action:log 로 들어가고, 전달 프로그램이 알림에 붙여 보낸다 ──
+# 여기에 없는 룰은 모두 review(사람이 확인)다. 막을 IP 가 없거나 내부 IP 면 block 이어도 review 로 내린다 (forwarder 의 NEVER_BLOCK)
+[actions]
+block = [  # 자동 차단. 막을 IP 가 분명하고 정상 작업에서 나올 수 없는 것만
+  "8cb84371-d053-4f4f-bce0-c74990e28f28", "fa210b61-b627-4e5e-86f4-17e8270656ab", "lab-ssh-many-fails",
+]
+log = [    # 기록만. 평범한 관리 작업에도 울리는 것
+  "17b0a495-4d9f-414c-8ad0-92f018b8e001",  # systemd 서비스 생성
+  "ff10d4d8-fea7-422d-afb1-e5a2702369a9",  # cron 작업 생성, 변경
+  "46b082d7-ac87-44e0-87b7-f06b86176e6d",  # SSH 설정 파일 변경
+  "8a1b0278-0f9a-487d-96bd-d4833298e87a",  # SUID 비트 설정
+  "5c495612-9992-49a7-afe3-0f647671fb60",  # 처음 보는 IP 의 SSH 접속
+  "be70614d-4295-473c-a953-582aef41c865", "8d8c0b55-ef27-4c20-959f-fa8dd3ac25e6",  # curl, wget 으로 파일 내보내기
+  "2339f03c-f53f-40fa-834b-40c5983fc41f", "d54b649d-46d0-4b4c-a9a7-1bc9fc458d3c",  # 커널 모듈 올리기
+]
+
 # ── 기본 제공 룰: 고르고 주기만 바꾼다 ──
 [prebuilt]
 "8cb84371-d053-4f4f-bce0-c74990e28f28" = "SSH 대입 성공 (15초에 25번)"
@@ -74,7 +90,7 @@ file where event.action == "updated" and file.path like
 
 [[custom]]
 rule_id = "lab-ssh-many-fails"
-name = "[실험 013] 한 IP 가 SSH 접속에 5분 동안 10번 실패"
+name = "[실험 013] 한 IP 가 SSH 접속에 5분 동안 20번 실패"
 description = "기본 룰은 같은 계정으로 30초에 60번 틀려야 울린다. 계정을 바꿔 가며 시도하거나 천천히 시도하면 놓친다"
 severity = "medium"
 risk_score = 47
@@ -83,7 +99,8 @@ language = "kuery"
 from = "now-5m"
 index = ["logs-system.auth-*"]
 query = "event.category:authentication and event.action:ssh_login and event.outcome:failure and source.ip:*"
-threshold = { field = ["host.name", "source.ip"], value = 10, cardinality = [] }
+# 자동 차단하는 룰이라 넉넉하게 잡는다. 없는 계정은 한 번 틀릴 때 2건까지 남아서, 10 이면 계정 이름을 잘못 친 직원이 막힌다 (실험 014)
+threshold = { field = ["host.name", "source.ip"], value = 20, cardinality = [] }
 
 [[custom]]
 rule_id = "lab-port-scan"

@@ -21,23 +21,28 @@ h1{font-size:22px;margin:0 0 12px} #beat{padding:10px 14px;border-radius:6px;mar
 .good{background:#dff3e8;color:#0b5a37} .bad{background:#fbe0dd;color:#8f1d12}
 table{border-collapse:collapse;width:100%} th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #d9dde5;vertical-align:top}
 th{background:#f3f5f9;position:sticky;top:0} td.what{font-family:Consolas,monospace;font-size:13px;word-break:break-all}
+td:nth-child(-n+3),th:nth-child(-n+3){white-space:nowrap}
+.block{background:#a3190c;color:#fff;font-weight:700} .review{background:#ffe9b8;color:#5c3c00;font-weight:700} .log{color:#4a5160}
 .critical,.high{color:#a3190c;font-weight:700} .medium{color:#8a5a00;font-weight:700} .low{color:#4a5160}
 </style><h1>윗단이 받은 알림 <span id="n"></span></h1><div id="beat">불러오는 중</div>
-<table><thead><tr><th>받은 시각<th>심각도<th>룰<th>서버<th>사용자<th>출발 IP<th>무엇을</tr></thead><tbody id="rows"></tbody></table>
+<p id="sum"></p>
+<table><thead><tr><th>받은 시각<th>대응<th>심각도<th>룰<th>서버<th>사용자<th>출발 IP<th>무엇을</tr></thead><tbody id="rows"></tbody></table>
 <script>
 async function draw(){
   const beat=document.getElementById("beat");
   try{
     const all=await (await fetch("/received")).json(), alerts=all.filter(x=>x.type==="alert"), last=all.filter(x=>x.type==="heartbeat").pop();
     document.getElementById("n").textContent=alerts.length+"건";
+    const name={block:"차단",review:"확인",log:"기록"}, count=a=>alerts.filter(x=>x.action===a).length, ips=[...new Set(alerts.map(x=>x.block_ip).filter(Boolean))];
+    document.getElementById("sum").textContent="차단 "+count("block")+"건 · 확인 "+count("review")+"건 · 기록 "+count("log")+"건 · 차단을 요청받은 IP "+ips.length+"개"+(ips.length?": "+ips.slice(-10).join(", "):"")+" (시험용이라 실제로 막지는 않음)";
     const age=last?Math.round(Date.now()/1000-last.at):null, good=last&&last.healthy&&age<=30;
     beat.className=good?"good":"bad";
     beat.textContent=!last?"생존 신호를 받은 적이 없음":(good?"감시 정상":"감시 이상")+" · 마지막 생존 신호 "+age+"초 전 · 로그가 들어온 지 "
-      +Object.entries(last.last_event_age_sec||{}).map(([k,v])=>k+" "+v+"초").join(", ")+" · 룰이 돈 지 "+(last.last_rule_run_age_sec??"?")+"초";
+      +Object.entries(last.last_event_age_sec||{}).map(([k,v])=>k+" "+v+"초").join(", ")+" · 룰이 돈 지 "+(last.last_rule_run_age_sec??"?")+"초 · 알림 전달을 확인한 지 "+(last.last_forward_age_sec??"?")+"초";
     document.getElementById("rows").replaceChildren(...alerts.slice(-200).reverse().map(x=>{
       const tr=document.createElement("tr");
-      [new Date(x.at*1000).toLocaleTimeString("ko-KR"),x.severity,x.rule,x.host,x.user,x.source_ip,x.file||x.command||x.reason].forEach((v,i)=>{
-        const td=document.createElement("td"); td.textContent=v??"-"; if(i===1)td.className=x.severity; if(i===6)td.className="what"; tr.append(td)});
+      [new Date(x.at*1000).toLocaleTimeString("ko-KR"),name[x.action],x.severity,x.rule,x.host,x.user,x.source_ip,x.file||x.command||x.reason].forEach((v,i)=>{
+        const td=document.createElement("td"); td.textContent=v??"-"; if(i===1)td.className=x.action||""; if(i===2)td.className=x.severity; if(i===7)td.className="what"; tr.append(td)});
       return tr}));
   }catch(e){beat.className="bad"; beat.textContent="윗단에 연결할 수 없음"}
 }

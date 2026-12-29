@@ -202,9 +202,20 @@ def alerts_since(since: str) -> list[dict]:
 
 
 def together(jobs: list[tuple]) -> None:
-    threads = [threading.Thread(target=f, args=args) for f, *args in jobs]
+    """동시에 실행한다. 스레드 안의 오류는 그냥 두면 조용히 사라지므로 모아서 다시 던진다."""
+    errors: list[BaseException] = []
+
+    def safe(work, *args) -> None:
+        try:
+            work(*args)
+        except BaseException as e:  # noqa: BLE001  (run 은 SystemExit 을 던진다)
+            errors.append(e)
+
+    threads = [threading.Thread(target=safe, args=job) for job in jobs]
     [t.start() for t in threads]
     [t.join() for t in threads]
+    if errors:
+        raise errors[0]
 
 
 def rerun_rules() -> None:

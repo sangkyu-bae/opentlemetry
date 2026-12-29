@@ -1,0 +1,17 @@
+{
+  "description": "실험 014: SSH 계정 이름에 가짜 IP 를 넣어 출발 IP 를 속이는 것을 막는다. 계정 이름은 공격자가 정하므로, sshd 가 줄 끝에 직접 붙이는 마지막 ' from <IP> port <번호>' 만 믿는다",
+  "processors": [
+    {
+      "script": {
+        "if": "ctx.message instanceof String && ctx.source?.ip != null && (ctx.message.startsWith('Failed ') || ctx.message.startsWith('Invalid user '))",
+        "source": "int i = ctx.message.lastIndexOf(' from '); if (i < 0) return; String rest = ctx.message.substring(i + 6); int end = rest.indexOf(' '); String ip = end < 0 ? rest : rest.substring(0, end); if (ip.equals(ctx.source.ip)) return; String head = ctx.message.substring(0, i); String name; if (head.startsWith('Invalid user ')) { name = head.substring(13); } else { name = head.substring(head.indexOf(' for ') + 5); if (name.startsWith('invalid user ')) name = name.substring(13); } ctx.source = ['address': ip]; ctx.user = ['name': name]; ctx.related = ['user': [name]]; if (ctx.tags == null) ctx.tags = []; ctx.tags.add('forged-source-ip');"
+      }
+    },
+    {
+      "convert": {
+        "if": "ctx.tags != null && ctx.tags.contains('forged-source-ip')",
+        "field": "source.address", "target_field": "source.ip", "type": "ip", "ignore_failure": true
+      }
+    }
+  ]
+}
