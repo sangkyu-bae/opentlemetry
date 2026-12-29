@@ -63,6 +63,7 @@ flowchart LR
 | [009](experiments/009-ebpf-server-events.md) | 서버에서 일어난 일을 eBPF로 감지해서 화면까지 보낼 수 있는가? Java Agent가 못 보는 것을 볼 수 있는가? | Tetragon, VM | 완료 (OBI 비교는 남음) |
 | [010](experiments/010-ssh-session.md) | 어디서 접속한 누가 무엇을 했는지 한 화면에 이을 수 있는가? | 009의 VM, `journald` receiver | 완료 (앱 이벤트와 잇기는 남음) |
 | [011](experiments/011-ssh-alert.md) | 여러 번 실패한 IP가 접속에 성공하면 사람이 보지 않아도 알 수 있는가? | Grafana 알림 규칙, webhook 수신기 | 완료 (메신저 연결과 비밀번호 실패 횟수 세기는 남음) |
+| [012](experiments/012-realtime-forward.md) | Elastic 룰로 탐지한 것을 윗단까지 빠짐없이, 몇 초 만에 넘길 수 있는가? | 탐지 룰, 전달 프로그램, FIM 연동 | 완료 (실제 윗단 연결은 남음) |
 
 ### 007. 유실과 중복
 - 비교: 메모리 큐(기본) / `file_storage`를 붙인 디스크 큐
@@ -124,6 +125,7 @@ flowchart LR
 | # | 추가일 | 하고 싶은 것 / 확인하고 싶은 것 | 연결된 실험 | 상태 |
 |---|---|---|---|---|
 | 1 | 2026-12-25 | Docker로 리눅스 서버를 띄우고, 그 안에서 일어나는 일을 eBPF가 감지해서 로그로 넘기고, 적재해서 화면으로 볼 수 있는지 | [009](experiments/009-ebpf-server-events.md) | 됨. VM에서는 SSH 접속부터 root 전환, 네트워크 연결, 파일 변경까지 Grafana에 보임. Docker Desktop에서는 명령 실행만 됨 |
+| 2 | 2026-12-28 | 해킹 여부를 실시간으로 탐지해서 윗단으로 넘기기. Elastic Security에 룰을 배치하는 방식으로 | [012](experiments/012-realtime-forward.md) | 됨. 시험용 수신 서버까지 확인 |
 
 ---
 
@@ -133,7 +135,7 @@ flowchart LR
 |---|---|---|
 | 이벤트 전송 경로 | OTLP로 바로 전송 / JSON 파일로 남기고 Collector가 읽음 | 006 결과를 보고 |
 | 필드 이름 기준 | OTel Semantic Conventions / ECS(Elastic Common Schema) | Loki를 유지하면 OTel. Elastic 탐지 규칙을 쓰려면 ECS로 바꿔야 한다(공식 문서). 006 시작 전에 확정 |
-| 보안 이벤트 저장소 | Loki / Elastic / 둘 다 | 008의 제안: 앱 관측은 Loki 유지, 해킹 탐지가 목적이면 Elastic Security. 아직 확정하지 않음 |
+| 보안 이벤트 저장소 | Loki / Elastic / 둘 다 | 008의 제안: 앱 관측은 Loki 유지, 해킹 탐지가 목적이면 Elastic Security. 해킹 탐지는 Elastic 룰로 하기로 하고 012를 진행했다 |
 | 공통 모듈(SDK)로 분리 | `common`에 두기 / 별도 starter로 분리 | 006 이후. 두 모드에서 같은 결과가 나오는지 확인하기 전에는 나누지 않는다 |
 
 ### 이번 범위에서 뺀 것

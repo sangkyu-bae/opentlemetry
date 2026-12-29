@@ -1,0 +1,72 @@
+# 실험 012 에서 켜는 탐지 룰. 적용: python -I scripts/elastic_forward.py up
+interval = "10s"   # 기본 제공 룰은 5분이다
+
+# ── 기본 제공 룰: 고르고 주기만 바꾼다 ──
+[prebuilt]
+"8cb84371-d053-4f4f-bce0-c74990e28f28" = "SSH 대입 성공 (15초에 25번)"
+"1c27fa22-7727-4dd3-81c0-de6da5555feb" = "SSH 대입 시도, 내부 IP (30초에 60번)"
+"5c495612-9992-49a7-afe3-0f647671fb60" = "처음 보는 IP 의 SSH 접속"
+"46b082d7-ac87-44e0-87b7-f06b86176e6d" = "SSH 설정 파일 변경"
+"6148b9f5-5b12-4704-9ef7-f4b4c5dd9bb5" = "웹 서버가 의심스러운 명령 실행"
+"f16fca20-4d6c-43f9-aec1-20b6de3b0aeb" = "웹 서버가 의심스러운 프로그램 실행"
+"48b3d2e3-f4e8-41e6-95e6-9b2091228db3" = "리버스 셸"
+"2138bb70-5a5e-42fd-be5e-b38edf6a6777" = "리버스 셸 (자식 프로세스)"
+"76e4d92b-61c1-4a95-ab61-5fd94179a1ee" = "리버스 셸 (스크립트 언어)"
+"5a3d5447-31c9-409a-aed1-72f9921594fd" = "리버스 셸 (Java)"
+"17b0a495-4d9f-414c-8ad0-92f018b8e001" = "systemd 서비스 생성"
+"ff10d4d8-fea7-422d-afb1-e5a2702369a9" = "cron 작업 생성, 변경"
+"931e25a5-0f5e-4ae0-ba0d-9e94eff7e3a4" = "sudoers 파일 변경"
+"76152ca1-71d0-4003-9e37-0983e12832da" = "명령으로 NOPASSWD 추가"
+"43d6ec12-2b1c-47b5-8f35-e9de65551d3b" = "계정을 관리자 그룹에 추가"
+"8a1b0278-0f9a-487d-96bd-d4833298e87a" = "SUID 비트 설정"
+"aa895aea-b69c-4411-b110-8d7599634b30" = "시스템 로그 삭제"
+"367409cf-6353-4319-9247-b8ef94e13888" = "명령 기록 파일 삭제"
+"7bcbb3ac-e533-41ad-a612-d6c3bf666aba" = "명령 기록 조작"
+
+# ── 직접 만든 룰 ──
+# "3번 실패한 뒤 SSH 접속 성공"은 실험 008 의 것(scripts/elastic_lab.py 의 CUSTOM)을 같이 쓴다
+
+[[custom]]
+rule_id = "lab-java-shell"
+name = "[실험 012] Java 앱이 셸이나 다운로드 도구를 실행"
+description = "기본 룰은 Spring Boot 를 실행 인자의 클래스 이름으로만 알아봐서 java -jar 로 띄운 앱을 놓친다"
+severity = "critical"
+risk_score = 90
+index = ["logs-endpoint.events.process-*"]
+query = '''
+process where host.os.type == "linux" and event.type == "start" and event.action == "exec"
+  and process.parent.name == "java"
+  and process.name in ("sh", "bash", "dash", "ash", "zsh", "ksh", "busybox", "curl", "wget", "nc", "nc.openbsd", "ncat", "socat", "python3", "perl")
+'''
+
+[[custom]]
+rule_id = "lab-authorized-keys"
+name = "[실험 012] authorized_keys 변경"
+description = "기본 룰은 5일 안에 처음 쓴 프로그램일 때만 알린다. 또 Elastic Defend 는 있던 파일에 덧붙이는 것을 기록하지 않아서 FIM 연동의 기록을 본다"
+severity = "high"
+risk_score = 73
+index = ["logs-fim.event-*"]
+query = '''
+file where event.action in ("created", "updated", "moved") and file.name in ("authorized_keys", "authorized_keys2")
+'''
+
+[[custom]]
+rule_id = "lab-system-file-append"
+name = "[실험 012] 있던 시스템 설정 파일을 고침"
+description = "cron, sudoers, systemd 기본 룰은 새로 만든 파일만 본다. 있던 파일을 고친 것은 이 룰이 본다"
+severity = "high"
+risk_score = 73
+index = ["logs-fim.event-*"]
+query = '''
+file where event.action == "updated" and file.path like
+  ("/etc/crontab", "/etc/cron.*/*", "/etc/sudoers", "/etc/sudoers.d/*", "/etc/systemd/system/*", "/etc/ld.so.preload", "/etc/ssh/sshd_config*")
+'''
+
+# ── FIM(파일 무결성 감시) 연동: 있던 파일에 덧붙인 것도 기록한다. Elastic Defend 는 리눅스에서 이것을 기록하지 않는다 ──
+[fim]
+paths = ["/home", "/root", "/etc"]
+include_files = [
+  '/\.ssh/authorized_keys2?$',
+  '^/etc/(crontab|sudoers|ld\.so\.preload)$',
+  '^/etc/(cron\.[a-z]+|sudoers\.d|systemd/system|ssh)/',
+]

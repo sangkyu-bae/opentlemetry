@@ -11,4 +11,12 @@ telemetry.allowChangingOptInStatus: false
 newsfeed.enabled: false
 # Fleet Server 는 VM 안의 Agent 가 겸한다 (localhost 에만 열린다)
 xpack.fleet.agents.fleet_server.hosts: ["http://localhost:8220"]
-xpack.fleet.agents.elasticsearch.hosts: ["http://elasticsearch:9200"]
+xpack.fleet.outputs:
+  - id: fleet-default-output
+    name: default
+    type: elasticsearch
+    hosts: ["http://elasticsearch:9200"]
+    is_default: true
+    is_default_monitoring: true
+    # 기본값(balanced)은 로그를 최대 10초 모았다 보낸다. 실시간 탐지가 목적이라 1초로 줄인다 (실험 012)
+    preset: latency

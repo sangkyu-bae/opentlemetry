@@ -29,6 +29,30 @@ services:
     volumes: ["./kibana.yml:/usr/share/kibana/config/kibana.yml:ro"]
     networks: [lab]
 
+  # 실험 012: 알림을 읽어서 윗단으로 보낸다. python -I scripts/elastic_forward.py up 으로 띄운다
+  forwarder:
+    profiles: [forward]
+    image: python:3.13-alpine
+    command: ["python", "-u", "/app/forward.py"]
+    environment:
+      ES_URL: http://elasticsearch:9200
+      ES_API_KEY: ${FORWARDER_API_KEY:-}   # 알림과 로그 읽기, 전달 위치 저장만 할 수 있는 키
+      TARGET_URL: http://upstream:8099/alerts
+    volumes: ["./forwarder:/app:ro"]
+    mem_limit: 128m
+    restart: on-failure
+    networks: [lab]
+
+  # 실험 012: 시험용 윗단. 받은 알림 보기: docker logs -f otel-lab-elastic-upstream-1
+  upstream:
+    profiles: [forward]
+    image: python:3.13-alpine
+    command: ["python", "-u", "/app/upstream.py"]
+    volumes: ["./forwarder:/app:ro"]
+    mem_limit: 128m
+    ports: ["127.0.0.1:8099:8099"]
+    networks: [lab]
+
 volumes:
   data:
 
