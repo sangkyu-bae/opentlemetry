@@ -59,10 +59,10 @@ flowchart LR
 |---|---|---|---|
 | [006](experiments/006-security-event.md) | trace를 10%만 샘플링해도 보안 이벤트는 100% 남는가? 두 모드에서 필드가 같은가? | 주문 소유자 필드, 조회 API | 설계 초안 |
 | 007 | Collector나 저장소가 죽었다 살아나면 몇 건이 유실, 중복되는가? | `file_storage` 설정, 중단 시나리오 | 후보 |
-| 008 | 같은 탐지 규칙을 Loki와 Elastic으로 만들면 무엇이 다른가? | Elasticsearch, Kibana | 후보 |
+| [008](experiments/008-loki-vs-elastic.md) | 같은 탐지 규칙을 Loki와 Elastic으로 만들면 무엇이 다른가? | Elasticsearch, Kibana, Elastic Agent | 완료 (SSH 시나리오로 비교. 앱 이벤트 비교는 006 이후) |
 | [009](experiments/009-ebpf-server-events.md) | 서버에서 일어난 일을 eBPF로 감지해서 화면까지 보낼 수 있는가? Java Agent가 못 보는 것을 볼 수 있는가? | Tetragon, VM | 완료 (OBI 비교는 남음) |
 | [010](experiments/010-ssh-session.md) | 어디서 접속한 누가 무엇을 했는지 한 화면에 이을 수 있는가? | 009의 VM, `journald` receiver | 완료 (앱 이벤트와 잇기는 남음) |
-| [011](experiments/011-ssh-alert.md) | 여러 번 실패한 IP가 접속에 성공하면 사람이 보지 않아도 알 수 있는가? | Grafana 알림 규칙, webhook 수신기 | 완료 (메신저 연결과 비밀번호 실패는 남음) |
+| [011](experiments/011-ssh-alert.md) | 여러 번 실패한 IP가 접속에 성공하면 사람이 보지 않아도 알 수 있는가? | Grafana 알림 규칙, webhook 수신기 | 완료 (메신저 연결과 비밀번호 실패 횟수 세기는 남음) |
 
 ### 007. 유실과 중복
 - 비교: 메모리 큐(기본) / `file_storage`를 붙인 디스크 큐
@@ -74,6 +74,8 @@ flowchart LR
 - 순서가 있는 규칙: 거부가 발생한 뒤 2분 안에 같은 사용자의 조회 성공
 - 두 저장소에 같은 이벤트를 보내고, 규칙 작성 난이도와 탐지 결과를 비교한다.
 - Elastic을 추가하면 로컬 Docker 메모리(약 15GiB)를 많이 쓴다. 다른 컨테이너를 내리고 진행해야 할 수 있다.
+
+결과: 앱 이벤트(006)가 아직 없어서 SSH 공격으로 비교했다. 한쪽이 다 잡지 못하고 서로 놓치는 것이 달랐다. Elastic이 더 많이 잡았고 순서도 볼 수 있다. 기본 규칙은 주기가 5분이라 느리지만, 직접 만든 규칙을 10초로 돌리면 Grafana에 뒤지지 않았다. 대신 메모리를 약 4배 쓰고, 무료로는 알림을 밖으로 바로 보내지 못해 API로 읽어 가야 한다. 위의 두 규칙은 006을 마친 뒤 비교할 수 있다.
 
 ### 009. eBPF
 서버에서 일어난 일이 화면까지 도달하는지를 먼저 확인하고, Java Agent와의 비교는 그다음에 한다.
@@ -130,8 +132,8 @@ flowchart LR
 | 항목 | 선택지 | 언제 정하나 |
 |---|---|---|
 | 이벤트 전송 경로 | OTLP로 바로 전송 / JSON 파일로 남기고 Collector가 읽음 | 006 결과를 보고 |
-| 필드 이름 기준 | OTel Semantic Conventions / ECS(Elastic Common Schema) | 006 시작 전 임시로, 008에서 확정 |
-| 보안 이벤트 저장소 | Loki / Elastic / 둘 다 | 008 결과를 보고 |
+| 필드 이름 기준 | OTel Semantic Conventions / ECS(Elastic Common Schema) | Loki를 유지하면 OTel. Elastic 탐지 규칙을 쓰려면 ECS로 바꿔야 한다(공식 문서). 006 시작 전에 확정 |
+| 보안 이벤트 저장소 | Loki / Elastic / 둘 다 | 008의 제안: 앱 관측은 Loki 유지, 해킹 탐지가 목적이면 Elastic Security. 아직 확정하지 않음 |
 | 공통 모듈(SDK)로 분리 | `common`에 두기 / 별도 starter로 분리 | 006 이후. 두 모드에서 같은 결과가 나오는지 확인하기 전에는 나누지 않는다 |
 
 ### 이번 범위에서 뺀 것

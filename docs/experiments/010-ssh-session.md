@@ -126,7 +126,7 @@ uid=0     /usr/bin/sudo > /usr/bin/su - -c "cat /etc/shadow > /dev/null"
 
 ## 미검증 / 다음 단계
 
-- 키 인증만 시험했다. 비밀번호 인증 실패(`Failed password`)는 해석하지 않으므로 실패 표에 나오지 않는다.
+- 키 인증만 시험했다. 비밀번호 인증 실패(`Failed password`)는 해석하지 않는다. 비밀번호를 틀리다가 접속을 끊으면 접속 1번이 실패 1번으로 나오고, 6번을 채워 sshd가 끊으면 나오지 않는다([실험 008](008-loki-vs-elastic.md)).
 - OpenSSH 9.8부터는 접속을 처리하는 실행 파일이 `sshd-session`으로 나뉜다고 알려져 있다. 그런 서버에서는 로그의 이름도 달라질 수 있으므로 `login.yaml`의 조건을 다시 확인해야 한다.
 - root는 `_UID=0`으로 로그를 보낼 수 있으므로 root의 위조는 막지 못한다.
 - `auditctl --loginuid-immutable`로 세션 번호 변경을 막을 수 있는지 확인하지 않았다.

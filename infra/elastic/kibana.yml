@@ -1,0 +1,14 @@
+server.host: "0.0.0.0"
+server.publicBaseUrl: http://localhost:5601
+elasticsearch.hosts: ["http://elasticsearch:9200"]
+elasticsearch.username: kibana_system
+elasticsearch.password: ${KIBANA_PASSWORD}
+# 없으면 탐지 규칙을 켤 수 없다
+xpack.encryptedSavedObjects.encryptionKey: ${KIBANA_ENCRYPTION_KEY}
+# 사용 통계를 외부로 보내지 않는다
+telemetry.optIn: false
+telemetry.allowChangingOptInStatus: false
+newsfeed.enabled: false
+# Fleet Server 는 VM 안의 Agent 가 겸한다 (localhost 에만 열린다)
+xpack.fleet.agents.fleet_server.hosts: ["http://localhost:8220"]
+xpack.fleet.agents.elasticsearch.hosts: ["http://elasticsearch:9200"]
