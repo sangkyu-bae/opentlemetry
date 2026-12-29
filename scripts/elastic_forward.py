@@ -59,25 +59,32 @@ def action_of(rule_id: str) -> str:
     return next((action for action, ids in RULES["actions"].items() if rule_id in ids), "review")
 
 
+def tags_of(rule_id: str) -> list[str]:
+    """전달 프로그램이 읽는 태그. 대응 구분(실험 014)과 접근 로그에서 요청을 찾을지(실험 015)."""
+    return [f"action:{action_of(rule_id)}", *(["lookup:web"] if rule_id in RULES["web"]["lookup"] else [])]
+
+
 def apply_rules() -> None:
     known = {*RULES["prebuilt"], lab.CUSTOM["rule_id"], *(x["rule_id"] for x in RULES["custom"])}
     if wrong := {x for ids in RULES["actions"].values() for x in ids} - known:
         raise SystemExit(f"rules.toml 의 [actions] 에 켜지 않은 룰이 있음: {wrong}")
+    if wrong := set(RULES["web"]["lookup"]) - known:
+        raise SystemExit(f"rules.toml 의 [web] 에 켜지 않은 룰이 있음: {wrong}")
     lab.install_rules(RULES["prebuilt"])
     url = f"{lab.KIBANA}/api/detection_engine/rules"
 
     def tune(rule_id: str) -> None:
-        lab.api("PATCH", url, {"rule_id": rule_id, "interval": RULES["interval"], "enabled": True}, version=API)
+        lab.api("PATCH", url, {"rule_id": rule_id, "interval": RULES["interval"], "max_signals": RULES["max_signals"], "enabled": True}, version=API)
 
     def put(rule: dict) -> None:
-        body = {"type": "eql", "language": "eql", "from": "now-9m", **rule, "interval": RULES["interval"], "enabled": True, "tags": [f"action:{action_of(rule['rule_id'])}"]}
+        body = {"type": "eql", "language": "eql", "from": "now-9m", **rule, "interval": RULES["interval"], "max_signals": RULES["max_signals"], "enabled": True, "tags": tags_of(rule["rule_id"])}
         exists = lab.api("GET", f"{url}?rule_id={rule['rule_id']}", version=API, ok=(404,))
         lab.api("PUT" if exists else "POST", url, body, version=API)
 
     lab.together([(tune, x) for x in RULES["prebuilt"]] + [(put, x) for x in (*RULES["custom"], lab.CUSTOM)])
 
     def label(rule: dict) -> None:
-        tags = [*(x for x in rule["tags"] if not x.startswith("action:")), f"action:{action_of(rule['rule_id'])}"]
+        tags = [*(x for x in rule["tags"] if not x.startswith(("action:", "lookup:"))), *tags_of(rule["rule_id"])]
         if tags != rule["tags"]:
             lab.api("PATCH", url, {"rule_id": rule["rule_id"], "tags": tags}, version=API)
 
@@ -164,8 +171,8 @@ def mode(name: str) -> None:
 
 
 def received(since: float = 0) -> list[dict]:
-    with urllib.request.urlopen(f"{UPSTREAM}/received", timeout=5) as r:
-        return [x for x in json.loads(r.read()) if x["at"] >= since]
+    with urllib.request.urlopen(f"{UPSTREAM}/received?since={since}", timeout=20) as r:
+        return json.loads(r.read())
 
 
 def sync_clock() -> float:

@@ -1,5 +1,6 @@
 # 실험 012, 013 에서 켜는 탐지 룰. 적용: python -I scripts/elastic_forward.py up
 interval = "10s"   # 기본 제공 룰은 5분이다
+max_signals = 1000 # 한 번 돌 때 만드는 알림 수. 기본 100개를 넘으면 버려서, 소음 속의 공격이 절반만 알림이 됐다 (실험 015). 1000 은 Kibana 기본 상한
 
 # ── 대응 구분 (실험 014): 룰 태그 action:block / action:review / action:log 로 들어가고, 전달 프로그램이 알림에 붙여 보낸다 ──
 # 여기에 없는 룰은 모두 review(사람이 확인)다. 막을 IP 가 없거나 내부 IP 면 block 이어도 review 로 내린다 (forwarder 의 NEVER_BLOCK)
@@ -15,6 +16,12 @@ log = [    # 기록만. 평범한 관리 작업에도 울리는 것
   "5c495612-9992-49a7-afe3-0f647671fb60",  # 처음 보는 IP 의 SSH 접속
   "be70614d-4295-473c-a953-582aef41c865", "8d8c0b55-ef27-4c20-959f-fa8dd3ac25e6",  # curl, wget 으로 파일 내보내기
   "2339f03c-f53f-40fa-834b-40c5983fc41f", "d54b649d-46d0-4b4c-a9a7-1bc9fc458d3c",  # 커널 모듈 올리기
+]
+
+# ── 웹 요청 찾기 (실험 015): 룰 태그 lookup:web 으로 들어간다. 전달 프로그램이 접근 로그에서 셸을 띄운 요청을 찾아 붙인다 ──
+[web]
+lookup = [  # 웹 앱이 직접 띄운 프로세스를 보는 룰만. 그 자식(리버스 셸의 bash)은 실행된 명령이 요청과 다르다
+  "lab-java-shell", "6148b9f5-5b12-4704-9ef7-f4b4c5dd9bb5",
 ]
 
 # ── 기본 제공 룰: 고르고 주기만 바꾼다 ──

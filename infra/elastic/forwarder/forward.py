@@ -14,7 +14,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, unquote_plus
 
 ES, KEY, TARGET = os.environ["ES_URL"], os.environ["ES_API_KEY"], os.environ["TARGET_URL"]
 NEVER_BLOCK = [ipaddress.ip_network(x.strip()) for x in os.environ["NEVER_BLOCK"].split(",")]  # 없거나 틀리면 뜨지 않는다
@@ -26,6 +28,13 @@ POLL_SEC, HEARTBEAT_SEC, MAX_BACKOFF_SEC = 1, 10, 10
 OVERLAP = timedelta(minutes=2)            # 알림 시각보다 늦게 검색되는 알림이 있어서, 이미 본 구간을 겹쳐 읽는다
 # 이보다 오래 소식이 없으면 healthy: false. VM 은 30초마다 프로세스를 하나 띄우고(실험 011), 룰은 10초마다 돈다
 EVENT_STALE_SEC, RULE_STALE_SEC, FORWARD_STALE_SEC = 60, 30, 30
+# 웹 요청이 일으킨 알림은 접근 로그에서 요청을 찾아 붙인다 (실험 015)
+LOOKUP, WEB_LOGS = "lookup:web", "logs-lab.web_access-*"
+# Elastic Defend 의 시각은 실제와 다르다. 서버를 켤 때마다 달라져서(0.2초, 0.7초) 서버마다 재서 보정한다. 재지 못하면 넓게 본다
+CLOCK_MARK, WEB_SLACK_SEC, CLOCK_UNKNOWN = "lab-clock", 0.05, (None, 2.0)
+FOLLOW_UP_BUDGET_SEC = 1                  # 다시 찾을 것이 많아도 새 알림을 이보다 오래 세워 두지 않는다
+WEB_WAIT_SEC, WEB_RETRY_SEC = 75, 5       # 접근 로그는 응답이 끝나야 남는다. 응답이 없으면 nginx 가 60초에 끊고 적는다
+NOT_FOUND = {"how": None, "ips": [], "request_count": 0, "requests": [], "clock_offset_sec": None}
 FIELDS = {  # 연동마다 필드가 달라서, 앞에서부터 값이 있는 것을 쓴다
     "time": ["@timestamp"], "event_time": ["kibana.alert.original_time"],
     "rule_id": ["kibana.alert.rule.rule_id"], "rule": ["kibana.alert.rule.name"],
@@ -75,7 +84,7 @@ def load() -> dict:
         return state
 
 
-def unsent(state: dict) -> list[dict]:
+def unsent(state: dict) -> Iterator[tuple[dict, list[str]]]:
     since = (parse(state["cursor"]) - OVERLAP).isoformat()
     hits = es("POST", f"{ALERTS}/_search?ignore_unavailable=true", {
         "size": 200, "_source": False, "fields": [TAGS, *(f for names in FIELDS.values() for f in names)], "sort": [{"@timestamp": "asc"}],
@@ -84,9 +93,62 @@ def unsent(state: dict) -> list[dict]:
             # building block: 순서를 보는 룰(EQL)이 재료마다 만드는 보조 알림. 화면에도 나오지 않는다
             "must_not": [{"exists": {"field": "kibana.alert.building_block_type"}}, {"ids": {"values": list(state["sent"])}}],
         }}})["hits"]["hits"]
-    return [{"type": "alert", "id": h["_id"],
-             **{k: next((h["fields"][f][0] for f in names if f in h["fields"]), None) for k, names in FIELDS.items()},
-             **decide(h["fields"].get(TAGS, []), h["fields"].get("source.ip", []))} for h in hits]
+    for h in hits:  # 요청을 찾는 동안 뒤의 알림까지 기다리지 않게 하나씩 내보낸다
+        tags = h["fields"].get(TAGS, [])
+        alert = {"type": "alert", "id": h["_id"], **{k: next((h["fields"][f][0] for f in names if f in h["fields"]), None) for k, names in FIELDS.items()}}
+        alert["web"] = find_request(alert) if LOOKUP in tags else None
+        yield {**alert, **decide(tags, h["fields"].get("source.ip", []))}, tags
+
+
+def ran_by(command: str, uri: str) -> bool:
+    """실행된 명령이 요청 주소에 들어 있는가. 시각만 맞는 요청과 달리, 그 요청이 시킨 일이라는 근거가 된다."""
+    script = command.split(" -c ", 1)[-1].strip()
+    once = unquote_plus(uri)
+    if len(script) >= 6 and (script in once or script in unquote_plus(once)):  # id, ls 처럼 짧은 것은 평범한 주소에도 들어 있다
+        return True
+    # 명령 삽입(host=1.1.1.1;whoami)은 요청 값이 명령의 일부가 된다. 셸의 특수 문자가 있는 값만 봐서 평범한 값은 거른다
+    return any(len(v) >= 6 and set(v) & set(";|&`$\n") and v in script for _, v in parse_qsl(uri.partition("?")[2]))
+
+
+def clock_offset(host: str) -> tuple[float | None, float]:
+    """(Defend 시각 - 실제 시각, 여유). 서버가 15초마다 '지금 시각'을 인자로 붙여 띄우는 프로세스(lab-clock)로 잰다."""
+    at, value = clocks.get(host, (0, CLOCK_UNKNOWN))
+    if time.time() - at < WEB_RETRY_SEC:
+        return value
+    hits = es("POST", "logs-endpoint.events.process-*/_search?ignore_unavailable=true&allow_no_indices=true", {
+        "size": 5, "_source": ["@timestamp", "process.args"], "sort": [{"@timestamp": "desc"}],
+        "query": {"bool": {"filter": [{"term": {"host.name": host}}, {"term": {"process.args": CLOCK_MARK}}, {"term": {"process.name": "true"}},
+                                      {"term": {"event.action": "exec"}}, {"range": {"@timestamp": {"gte": "now-5m"}}}]}}})["hits"]["hits"]
+    gaps = sorted(parse(h["_source"]["@timestamp"]).timestamp() - float(h["_source"]["process"]["args"][-1]) for h in hits)
+    value = (gaps[len(gaps) // 2], WEB_SLACK_SEC + gaps[-1] - gaps[0]) if gaps else CLOCK_UNKNOWN  # 시계가 흔들리면 그만큼 넓게 본다
+    clocks[host] = (time.time(), value)
+    return value
+
+
+def find_request(alert: dict) -> dict:
+    """셸이 뜬 시각에 처리 중이던 웹 요청을 찾는다. 찾지 못하거나 실패해도 알림은 보내야 하므로 오류를 밖으로 던지지 않는다."""
+    try:
+        offset, slack = clock_offset(alert["host"])
+        at = parse(alert["event_time"]).timestamp() - (offset or 0)
+        hits = es("POST", f"{WEB_LOGS}/_search?ignore_unavailable=true&allow_no_indices=true", {
+            "size": 1000, "_source": ["source.ip", "http", "url.original", "web"],
+            "runtime_mappings": {"start_ms": {"type": "long", "script": "if (doc['web.end_ms'].size() > 0) emit((long)(doc['web.end_ms'].value - doc['web.took'].value * 1000))"}},
+            "query": {"bool": {"filter": [
+                {"term": {"host.name": alert["host"]}}, {"range": {"start_ms": {"lte": int((at + slack) * 1000)}}},
+                {"range": {"web.end_ms": {"gte": int((at - slack) * 1000), "lte": int((at + WEB_WAIT_SEC) * 1000)}}}]}}})["hits"]["hits"]
+        found = []
+        for w in (h["_source"] for h in hits):
+            start = w["web"]["end_ms"] / 1000 - w["web"]["took"]
+            found.append({"ip": w["source"]["ip"], "method": w["http"]["request"]["method"], "url": w["url"]["original"][:500], "status": w["http"]["response"]["status_code"],
+                          "started": datetime.fromtimestamp(start, timezone.utc).isoformat(), "took_sec": w["web"]["took"], "gap_sec": round(at - start, 3),
+                          "forwarded_for": w["web"]["forwarded_for"] or None, "by_command": ran_by(alert["command"] or "", w["url"]["original"])})
+    except (*ERRORS, KeyError, TypeError) as e:
+        log("요청을 찾지 못함:", alert["rule"], reason(e))
+        return NOT_FOUND
+    sure = [x for x in found if x["by_command"]]
+    picked = sorted(sure or found, key=lambda x: abs(x["gap_sec"]))  # 시작하고 바로 셸을 띄운 것부터
+    return {"how": "command" if sure else "time" if found else None, "ips": list(dict.fromkeys(x["ip"] for x in picked)),
+            "request_count": len(picked), "requests": picked[:10], "clock_offset_sec": None if offset is None else round(offset, 3)}
 
 
 def decide(tags: list[str], ips: list[str]) -> dict:
@@ -95,6 +157,8 @@ def decide(tags: list[str], ips: list[str]) -> dict:
     if action != "block":
         return {"action": action if action == "log" else "review", "block_ip": None, "action_note": None}
     review = {"action": "review", "block_ip": None}
+    if LOOKUP in tags:  # 공격자가 명령이 적힌 링크를 남이 열게 하면 그 사람의 IP 가 나온다 (실험 015 에서 재현)
+        return {**review, "action_note": "웹 요청에서 찾은 IP 는 자동으로 막지 않음"}
     if len(ips) != 1:
         return {**review, "action_note": "막을 IP 를 하나로 정할 수 없음"}
     try:
@@ -126,15 +190,44 @@ def save(state: dict) -> None:
         progress["unsaved"] = True
 
 
+def send(body: dict) -> None:
+    try:
+        deliver(body)
+    except urllib.error.HTTPError as e:
+        if e.code >= 500 or e.code in (408, 429):
+            raise
+        # 다시 보내도 같은 답이 온다. 여기서 멈추면 뒤의 알림이 모두 막히므로 기록하고 넘어간다
+        log("거절당해서 버림", e.code, body["id"], body["rule"])
+
+
+def follow_up(state: dict) -> None:
+    """접근 로그가 알림보다 늦게 남을 수 있다. 잠시 더 찾아보고, 찾은 IP 가 달라지면 이어서 보낸다."""
+    pending, stop, changed = state.get("pending", {}), time.time() + FOLLOW_UP_BUDGET_SEC, False
+    for key, p in sorted(pending.items(), key=lambda x: x[1]["next"]):
+        if p["next"] > time.time() or time.time() > stop:
+            break
+        web = find_request(p)
+        if web["how"] and (web["how"], sorted(web["ips"])) != (p["how"], sorted(p["ips"])):
+            # 보내다 실패하면 같은 id 로 다시 보낸다. 받는 쪽이 중복을 거를 수 있다
+            body = {"type": "web", "id": f"{key}:web{p['n'] + 1}", "alert_id": key, **{k: p[k] for k in ("rule_id", "rule", "host", "event_time")},
+                    "web": web, **decide(p["tags"], [])}
+            send(body)
+            p.update(n=p["n"] + 1, how=web["how"], ips=web["ips"])
+            log("이어서 보냄", body["action"], body["block_ip"] or "", web["how"], len(web["ips"]), p["rule"])
+        p["next"], changed = time.time() + WEB_RETRY_SEC, True
+        if web["how"] == "command" or time.time() > p["until"]:
+            del pending[key]
+    if changed and not progress["unsaved"]:
+        save(state)
+
+
 def forward(state: dict) -> None:
-    for alert in unsent(state):
-        try:
-            deliver(alert)
-        except urllib.error.HTTPError as e:
-            if e.code >= 500 or e.code in (408, 429):
-                raise
-            # 다시 보내도 같은 답이 온다. 여기서 멈추면 뒤의 알림이 모두 막히므로 기록하고 넘어간다
-            log("거절당해서 버림", e.code, alert["id"], alert["rule"])
+    for alert, tags in unsent(state):
+        send(alert)
+        if alert["web"] and alert["web"]["how"] != "command":
+            state.setdefault("pending", {})[alert["id"]] = {
+                **{k: alert[k] for k in ("rule_id", "rule", "host", "event_time", "command")}, "tags": tags, "n": 0,
+                "how": alert["web"]["how"], "ips": alert["web"]["ips"], "next": time.time() + WEB_RETRY_SEC, "until": time.time() + WEB_WAIT_SEC}
         state["sent"][alert["id"]] = alert["time"]
         state["cursor"] = max(state["cursor"], alert["time"], key=parse)
         keep = parse(state["cursor"]) - OVERLAP
@@ -157,10 +250,13 @@ def heartbeat() -> dict:
                 {"range": {"@timestamp": {"gte": "now-1h"}}}, {"term": {"event.provider": "alerting"}},
                 {"term": {"event.action": "execute"}}, {"term": {"event.outcome": "success"}}]}},
             "aggs": {"last": {"max": {"field": "@timestamp"}}}})["aggregations"]["last"]["value"]
+        # 룰은 한 번에 만드는 알림 수가 정해져 있고 넘치면 버린다. 소음으로 진짜 공격을 묻을 수 있다. 최근 9분을 다시 읽어서 경고도 그만큼 남는다 (실험 015)
+        body["alert_limit_hit"] = es("POST", ".kibana-event-log-*/_count", {"query": {"bool": {"filter": [
+            {"range": {"@timestamp": {"gte": "now-1m"}}}, {"match_phrase": {"message": "maximum alert limit"}}]}}})["count"] > 0
         body["last_event_age_sec"] = {b["key"]: round(time.time() - b["last"]["value"] / 1000) for b in hosts}
         body["last_rule_run_age_sec"] = round(time.time() - rule / 1000) if rule else None
         body["last_forward_age_sec"] = round(time.time() - progress["at"])
-        body["healthy"] = (body["last_forward_age_sec"] <= FORWARD_STALE_SEC and bool(hosts) and max(body["last_event_age_sec"].values()) <= EVENT_STALE_SEC
+        body["healthy"] = (not body["alert_limit_hit"] and body["last_forward_age_sec"] <= FORWARD_STALE_SEC and bool(hosts) and max(body["last_event_age_sec"].values()) <= EVENT_STALE_SEC
                            and rule is not None and body["last_rule_run_age_sec"] <= RULE_STALE_SEC)
     except (OSError, KeyError, ValueError) as e:  # Elasticsearch 가 죽어도 "고장"이라는 신호는 보낸다
         body["error"] = str(e)[:200]
@@ -192,11 +288,13 @@ def alerts() -> None:
     if progress["unsaved"]:
         save(state)
     forward(state)
+    follow_up(state)
     if not progress["unsaved"]:
         progress["at"] = time.time()
 
 
 state: dict = {}
+clocks: dict[str, tuple[float, tuple[float | None, float]]] = {}
 progress = {"at": time.time(), "unsaved": False}  # 알림을 모두 보내고 위치까지 저장한 마지막 시각. 막힌 것을 생존 신호로 알린다
 
 if __name__ == "__main__":
