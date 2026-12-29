@@ -26,6 +26,7 @@ FIELDS = {  # 연동마다 필드가 달라서, 앞에서부터 값이 있는 �
     "rule_id": ["kibana.alert.rule.rule_id"], "rule": ["kibana.alert.rule.name"],
     "severity": ["kibana.alert.severity"], "risk_score": ["kibana.alert.risk_score"],
     "host": ["host.name"], "user": ["user.name", "process.user.name"], "source_ip": ["source.ip"],
+    "destination_ip": ["destination.ip"], "destination_port": ["destination.port"],
     "process": ["process.executable", "process.name"], "command": ["process.command_line"], "parent": ["process.parent.executable"],
     "file": ["file.path"], "reason": ["kibana.alert.reason"],
 }

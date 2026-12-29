@@ -1,4 +1,4 @@
-# 실험 012 에서 켜는 탐지 룰. 적용: python -I scripts/elastic_forward.py up
+# 실험 012, 013 에서 켜는 탐지 룰. 적용: python -I scripts/elastic_forward.py up
 interval = "10s"   # 기본 제공 룰은 5분이다
 
 # ── 기본 제공 룰: 고르고 주기만 바꾼다 ──
@@ -22,6 +22,16 @@ interval = "10s"   # 기본 제공 룰은 5분이다
 "aa895aea-b69c-4411-b110-8d7599634b30" = "시스템 로그 삭제"
 "367409cf-6353-4319-9247-b8ef94e13888" = "명령 기록 파일 삭제"
 "7bcbb3ac-e533-41ad-a612-d6c3bf666aba" = "명령 기록 조작"
+# 실험 013 에서 더한 것
+"fa210b61-b627-4e5e-86f4-17e8270656ab" = "SSH 대입 시도, 외부 IP (같은 계정으로 30초에 60번)"
+"be70614d-4295-473c-a953-582aef41c865" = "curl 로 파일 내보내기"
+"8d8c0b55-ef27-4c20-959f-fa8dd3ac25e6" = "wget 으로 파일 내보내기"
+"2339f03c-f53f-40fa-834b-40c5983fc41f" = "커널 모듈 올리기"
+"d54b649d-46d0-4b4c-a9a7-1bc9fc458d3c" = "이상한 위치의 커널 모듈 올리기"
+"6ee947e9-de7e-4281-a55d-09289bdf947e" = "터널링, 포트 포워딩"
+"3f12325a-4cc6-410b-8d4c-9fbbeb744cfd" = "Chisel 터널"
+# 포트 스캔, 서브넷 스캔, 계정을 바꿔 가는 SSH 시도의 기본 룰은 ES|QL 집계라서 돌 때마다 같은 알림을 다시 만든다.
+# 10초 주기로 쓸 수 없어서 아래에 threshold 룰로 직접 만들었다 (이미 알린 것은 다시 알리지 않는다)
 
 # ── 직접 만든 룰 ──
 # "3번 실패한 뒤 SSH 접속 성공"은 실험 008 의 것(scripts/elastic_lab.py 의 CUSTOM)을 같이 쓴다
@@ -61,6 +71,45 @@ query = '''
 file where event.action == "updated" and file.path like
   ("/etc/crontab", "/etc/cron.*/*", "/etc/sudoers", "/etc/sudoers.d/*", "/etc/systemd/system/*", "/etc/ld.so.preload", "/etc/ssh/sshd_config*")
 '''
+
+[[custom]]
+rule_id = "lab-ssh-many-fails"
+name = "[실험 013] 한 IP 가 SSH 접속에 5분 동안 10번 실패"
+description = "기본 룰은 같은 계정으로 30초에 60번 틀려야 울린다. 계정을 바꿔 가며 시도하거나 천천히 시도하면 놓친다"
+severity = "medium"
+risk_score = 47
+type = "threshold"
+language = "kuery"
+from = "now-5m"
+index = ["logs-system.auth-*"]
+query = "event.category:authentication and event.action:ssh_login and event.outcome:failure and source.ip:*"
+threshold = { field = ["host.name", "source.ip"], value = 10, cardinality = [] }
+
+[[custom]]
+rule_id = "lab-port-scan"
+name = "[실험 013] 서버가 다른 곳의 포트를 훑음"
+description = "한 프로그램이 한 주소의 포트 50개 이상에 2분 안에 접속을 시도했다"
+severity = "high"
+risk_score = 73
+type = "threshold"
+language = "kuery"
+from = "now-2m"
+index = ["logs-endpoint.events.network-*"]
+query = 'event.action:connection_attempted and not destination.ip:("127.0.0.0/8" or "::1")'
+threshold = { field = ["host.name", "process.name", "destination.ip"], value = 50, cardinality = [{ field = "destination.port", value = 50 }] }
+
+[[custom]]
+rule_id = "lab-subnet-scan"
+name = "[실험 013] 서버가 내부망의 여러 주소를 훑음"
+description = "한 프로그램이 내부 주소 20개 이상의 같은 포트에 2분 안에 접속을 시도했다. 뚫린 서버에서 옆 서버를 찾을 때 나온다"
+severity = "high"
+risk_score = 73
+type = "threshold"
+language = "kuery"
+from = "now-2m"
+index = ["logs-endpoint.events.network-*"]
+query = 'event.action:connection_attempted and destination.ip:("10.0.0.0/8" or "172.16.0.0/12" or "192.168.0.0/16")'
+threshold = { field = ["host.name", "process.name", "destination.port"], value = 20, cardinality = [{ field = "destination.ip", value = 20 }] }
 
 # ── FIM(파일 무결성 감시) 연동: 있던 파일에 덧붙인 것도 기록한다. Elastic Defend 는 리눅스에서 이것을 기록하지 않는다 ──
 [fim]
