@@ -34,7 +34,9 @@ LOOKUP, WEB_LOGS = "lookup:web", "logs-lab.web_access-*"
 CLOCK_MARK, WEB_SLACK_SEC, CLOCK_UNKNOWN = "lab-clock", 0.05, (None, 2.0)
 FOLLOW_UP_BUDGET_SEC = 1                  # 다시 찾을 것이 많아도 새 알림을 이보다 오래 세워 두지 않는다
 WEB_WAIT_SEC, WEB_RETRY_SEC = 75, 5       # 접근 로그는 응답이 끝나야 남는다. 응답이 없으면 nginx 가 60초에 끊고 적는다
-NOT_FOUND = {"how": None, "ips": [], "request_count": 0, "requests": [], "clock_offset_sec": None}
+# 앱이 프로세스를 띄울 때 남긴 기록. 요청의 IP 와 pid 가 같이 있어서 시각으로 짐작하지 않아도 된다 (실험 016)
+APP_LOGS, APP_SLACK_SEC = "logs-lab.process_start.otel-*", 10  # pid 는 돌려 쓰므로 시각도 본다. 두 시계의 차이보다 넉넉하면 된다
+NOT_FOUND = {"how": None, "confirmed": False, "ips": [], "request_count": 0, "requests": [], "clock_offset_sec": None, "trace_id": None}
 FIELDS = {  # 연동마다 필드가 달라서, 앞에서부터 값이 있는 것을 쓴다
     "time": ["@timestamp"], "event_time": ["kibana.alert.original_time"],
     "rule_id": ["kibana.alert.rule.rule_id"], "rule": ["kibana.alert.rule.name"],
@@ -84,10 +86,10 @@ def load() -> dict:
         return state
 
 
-def unsent(state: dict) -> Iterator[tuple[dict, list[str]]]:
+def unsent(state: dict) -> Iterator[tuple[dict, list[str], list[str]]]:
     since = (parse(state["cursor"]) - OVERLAP).isoformat()
     hits = es("POST", f"{ALERTS}/_search?ignore_unavailable=true", {
-        "size": 200, "_source": False, "fields": [TAGS, *(f for names in FIELDS.values() for f in names)], "sort": [{"@timestamp": "asc"}],
+        "size": 200, "_source": ["process.entity_id", "process.Ext.ancestry"], "fields": [TAGS, *(f for names in FIELDS.values() for f in names)], "sort": [{"@timestamp": "asc"}],
         "query": {"bool": {
             "filter": [{"range": {"@timestamp": {"gte": since}}}],
             # building block: 순서를 보는 룰(EQL)이 재료마다 만드는 보조 알림. 화면에도 나오지 않는다
@@ -96,8 +98,10 @@ def unsent(state: dict) -> Iterator[tuple[dict, list[str]]]:
     for h in hits:  # 요청을 찾는 동안 뒤의 알림까지 기다리지 않게 하나씩 내보낸다
         tags = h["fields"].get(TAGS, [])
         alert = {"type": "alert", "id": h["_id"], **{k: next((h["fields"][f][0] for f in names if f in h["fields"]), None) for k, names in FIELDS.items()}}
-        alert["web"] = find_request(alert) if LOOKUP in tags else None
-        yield {**alert, **decide(tags, h["fields"].get("source.ip", []))}, tags
+        process = h.get("_source", {}).get("process", {})  # 자신과 조상. 셸이 다시 띄운 프로세스도 처음 띄운 요청까지 거슬러 올라간다
+        lineage = [x for x in (process.get("entity_id"), *process.get("Ext", {}).get("ancestry", [])) if x]
+        alert["web"] = find_request(alert, lineage, LOOKUP in tags)
+        yield {**alert, **decide(tags, h["fields"].get("source.ip", []))}, tags, lineage
 
 
 def ran_by(command: str, uri: str) -> bool:
@@ -125,9 +129,61 @@ def clock_offset(host: str) -> tuple[float | None, float]:
     return value
 
 
-def find_request(alert: dict) -> dict:
-    """셸이 뜬 시각에 처리 중이던 웹 요청을 찾는다. 찾지 못하거나 실패해도 알림은 보내야 하므로 오류를 밖으로 던지지 않는다."""
+def starts(ids: set[str]) -> list[dict]:
+    return [h["_source"] for h in es("POST", "logs-endpoint.events.process-*/_search?ignore_unavailable=true&allow_no_indices=true", {
+        "size": 500, "_source": ["@timestamp", "process.pid", "process.Ext.ancestry"],
+        "query": {"bool": {"filter": [{"terms": {"process.entity_id": list(ids)}}, {"terms": {"event.action": ["fork", "exec"]}}]}}})["hits"]["hits"]] if ids else []
+
+
+def app_records(host: str, lineage: list[str]) -> list[dict]:
+    """이 프로세스나 조상을 앱이 띄웠다면, 앱이 그때 남긴 기록."""
+    born = starts(set(lineage))
+    # 순서를 보는 룰의 알림에는 조상이 적혀 있지 않다. 프로세스 이벤트에서 다시 읽는다
+    born += starts({x for p in born for x in p["process"].get("Ext", {}).get("ancestry", [])} - set(lineage))
+    either = [{"bool": {"filter": [{"term": {"app.child.pid": pid}}, {"range": {"@timestamp": {"gte": f"{at}||-{APP_SLACK_SEC}s", "lte": f"{at}||+{APP_SLACK_SEC}s"}}}]}}
+              for pid, at in {(p["process"]["pid"], p["@timestamp"][:19] + "Z") for p in born}]
+    if not either:
+        return []
+    names = {"ip": "client.address", "method": "http.request.method", "url": "url.path", "ended": "app.request.ended", "fetch_site": "app.request.fetch_site",
+             "id": "app.request.id", "trace_id": "trace_id"}
+    hits = es("POST", f"{APP_LOGS}/_search?ignore_unavailable=true&allow_no_indices=true", {
+        "size": 50, "_source": False, "fields": list(names.values()), "sort": [{"@timestamp": "asc"}],
+        "query": {"bool": {"filter": [{"term": {"host.name": host}}, {"bool": {"should": either, "minimum_should_match": 1}}]}}})["hits"]["hits"]
+    return [{k: h.get("fields", {}).get(f, [None])[0] for k, f in names.items()} for h in hits]
+
+
+def from_app(host: str, records: list[dict]) -> dict:
+    """앱의 기록에 있는 IP 가 웹 서버의 접근 로그와도 맞으면 confirmed.
+
+    앱의 기록만으로는 부족하다. 뚫린 서버 안에서 앱에 직접 요청하면 IP 헤더를 마음대로 적을 수 있고,
+    이미 끝난 요청(ended)의 정보가 작업 스레드에 남아 있으면 남의 IP 가 나온다. 둘 다 실험 016 에서 재현했다.
+    """
+    logs = {h["_source"]["web"]["id"]: h["_source"] for h in es("POST", f"{WEB_LOGS}/_search?ignore_unavailable=true&allow_no_indices=true", {
+        "size": 50, "_source": ["source.ip", "http", "url.original", "web"],
+        "query": {"bool": {"filter": [{"term": {"host.name": host}}, {"terms": {"web.id": [r["id"] for r in records if r["id"]]}}]}}})["hits"]["hits"]}
+    requests = []
+    for r in records:
+        w = logs.get(r["id"])
+        same = w is not None and w["source"]["ip"] == r["ip"]
+        requests.append({**r, "in_access_log": same, **({"url": w["url"]["original"][:500], "status": w["http"]["response"]["status_code"]} if same else {})})
+    # 뚫린 서버는 가짜 기록도 보낼 수 있다. 접근 로그와 맞는 것이 하나라도 있으면 나머지는 버린다
+    sure = [r for r in requests if r["in_access_log"] and not r["ended"]]
+    picked = sure or requests
+    ips = list(dict.fromkeys(r["ip"] for r in picked))
+    return {**NOT_FOUND, "how": "app", "confirmed": bool(sure) and len(ips) == 1, "ips": ips, "request_count": len(picked), "requests": picked[:10],
+            "trace_id": picked[0]["trace_id"]}
+
+
+def find_request(alert: dict, lineage: list[str], lookup: bool) -> dict | None:
+    """알림을 일으킨 웹 요청. 앱의 기록에서 먼저 찾고, 없으면 셸이 뜬 시각에 처리 중이던 요청을 접근 로그에서 찾는다(lookup 인 룰만).
+
+    찾지 못하거나 실패해도 알림은 보내야 하므로 오류를 밖으로 던지지 않는다."""
     try:
+        records = app_records(alert["host"], lineage)
+        if any(r["ip"] for r in records):
+            return from_app(alert["host"], [r for r in records if r["ip"]])
+        if not lookup:
+            return None
         offset, slack = clock_offset(alert["host"])
         at = parse(alert["event_time"]).timestamp() - (offset or 0)
         hits = es("POST", f"{WEB_LOGS}/_search?ignore_unavailable=true&allow_no_indices=true", {
@@ -144,10 +200,12 @@ def find_request(alert: dict) -> dict:
                           "forwarded_for": w["web"]["forwarded_for"] or None, "by_command": ran_by(alert["command"] or "", w["url"]["original"])})
     except (*ERRORS, KeyError, TypeError) as e:
         log("요청을 찾지 못함:", alert["rule"], reason(e))
-        return NOT_FOUND
+        return NOT_FOUND if lookup else None
     sure = [x for x in found if x["by_command"]]
+    if records:  # 앱이 띄웠지만 처리 중인 요청이 없었다(큐, 새 스레드). 시각만 맞는 요청은 남의 것이다
+        found = sure
     picked = sorted(sure or found, key=lambda x: abs(x["gap_sec"]))  # 시작하고 바로 셸을 띄운 것부터
-    return {"how": "command" if sure else "time" if found else None, "ips": list(dict.fromkeys(x["ip"] for x in picked)),
+    return {**NOT_FOUND, "how": "command" if sure else "time" if found else None, "ips": list(dict.fromkeys(x["ip"] for x in picked)),
             "request_count": len(picked), "requests": picked[:10], "clock_offset_sec": None if offset is None else round(offset, 3)}
 
 
@@ -206,28 +264,28 @@ def follow_up(state: dict) -> None:
     for key, p in sorted(pending.items(), key=lambda x: x[1]["next"]):
         if p["next"] > time.time() or time.time() > stop:
             break
-        web = find_request(p)
-        if web["how"] and (web["how"], sorted(web["ips"])) != (p["how"], sorted(p["ips"])):
+        web = find_request(p, p.get("lineage", []), LOOKUP in p["tags"]) or NOT_FOUND
+        if web["how"] and (web["how"], web["confirmed"], sorted(web["ips"])) != (p["how"], p.get("confirmed", False), sorted(p["ips"])):
             # 보내다 실패하면 같은 id 로 다시 보낸다. 받는 쪽이 중복을 거를 수 있다
             body = {"type": "web", "id": f"{key}:web{p['n'] + 1}", "alert_id": key, **{k: p[k] for k in ("rule_id", "rule", "host", "event_time")},
                     "web": web, **decide(p["tags"], [])}
             send(body)
-            p.update(n=p["n"] + 1, how=web["how"], ips=web["ips"])
+            p.update(n=p["n"] + 1, how=web["how"], confirmed=web["confirmed"], ips=web["ips"])
             log("이어서 보냄", body["action"], body["block_ip"] or "", web["how"], len(web["ips"]), p["rule"])
         p["next"], changed = time.time() + WEB_RETRY_SEC, True
-        if web["how"] == "command" or time.time() > p["until"]:
+        if web["confirmed"] or web["how"] == "command" or time.time() > p["until"]:
             del pending[key]
     if changed and not progress["unsaved"]:
         save(state)
 
 
 def forward(state: dict) -> None:
-    for alert, tags in unsent(state):
+    for alert, tags, lineage in unsent(state):
         send(alert)
-        if alert["web"] and alert["web"]["how"] != "command":
+        if alert["web"] and not alert["web"]["confirmed"]:
             state.setdefault("pending", {})[alert["id"]] = {
-                **{k: alert[k] for k in ("rule_id", "rule", "host", "event_time", "command")}, "tags": tags, "n": 0,
-                "how": alert["web"]["how"], "ips": alert["web"]["ips"], "next": time.time() + WEB_RETRY_SEC, "until": time.time() + WEB_WAIT_SEC}
+                **{k: alert[k] for k in ("rule_id", "rule", "host", "event_time", "command")}, "tags": tags, "lineage": lineage, "n": 0,
+                "how": alert["web"]["how"], "confirmed": False, "ips": alert["web"]["ips"], "next": time.time() + WEB_RETRY_SEC, "until": time.time() + WEB_WAIT_SEC}
         state["sent"][alert["id"]] = alert["time"]
         state["cursor"] = max(state["cursor"], alert["time"], key=parse)
         keep = parse(state["cursor"]) - OVERLAP

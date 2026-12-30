@@ -1,0 +1,39 @@
+# 실험 016: 웹 앱(Java Agent)의 기록을 받는다. 프로세스를 띄운 기록은 Elasticsearch 로, trace 는 기존 Tempo 로 보낸다
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # 앱의 다른 로그는 탐지에 쓰지 않으므로 버린다
+  filter/process:
+    error_mode: ignore
+    logs:
+      log_record: ['instrumentation_scope.name != "app.process-start"']
+  # 저장 위치: logs-lab.process_start.otel-default (.otel 은 exporter 가 붙인다)
+  resource/dataset:
+    attributes:
+      - {key: data_stream.dataset, value: lab.process_start, action: upsert}
+
+exporters:
+  elasticsearch:
+    endpoint: http://elasticsearch:9200
+    api_key: ${env:ES_API_KEY}   # 이 데이터 스트림에 쓰기만 할 수 있는 키
+    sending_queue:
+      batch:
+        flush_timeout: 200ms     # 기본값은 10초까지 모은다. 알림이 먼저 도착해 버린다
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [filter/process, resource/dataset]
+      exporters: [elasticsearch]
+    traces:
+      receivers: [otlp]
+      exporters: [otlp_grpc/tempo]

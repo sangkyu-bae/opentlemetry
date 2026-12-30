@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import random
 import subprocess
@@ -36,23 +37,29 @@ RULES = tomllib.loads((ROOT / "infra/elastic/rules.toml").read_text(encoding="ut
 UPSTREAM = "http://localhost:8099"
 API = "2023-10-31"
 WEB = {"jar": 8480, "loader": 8481}  # 같은 앱을 실행 방법만 다르게 띄운다
+# 앱은 앞의 둘이면 된다. 나머지는 OTel Java Agent 가 쓴다 (실험 016)
+MODULES = "java.base,jdk.httpserver,java.instrument,java.logging,java.management,java.naming,java.net.http,java.sql,jdk.management,jdk.unsupported"
 
 
 # ── 준비 ──
-def forwarder_key() -> None:
-    """전달 프로그램에는 관리자 비밀번호를 주지 않는다. 읽기와 자기 상태 저장만 되는 키를 만든다."""
+def api_key(variable: str, name: str, indices: list[dict]) -> None:
+    """프로그램에 관리자 비밀번호를 주지 않는다. 필요한 색인만 쓸 수 있는 키를 만들어 .env 에 적는다."""
     env = lab.settings()
-    if key := env.get("FORWARDER_API_KEY"):
+    if key := env.get(variable):
         req = urllib.request.Request(f"{lab.ES}/_security/_authenticate", headers={"Authorization": f"ApiKey {key}"})
         try:
             urllib.request.urlopen(req, timeout=10).close()
             return
         except urllib.error.HTTPError:
             pass  # Elastic 을 지우고 다시 만들면 예전 키는 쓸 수 없다
-    env["FORWARDER_API_KEY"] = lab.api("POST", f"{lab.ES}/_security/api_key", {"name": "lab-forwarder", "role_descriptors": {"forwarder": {"indices": [
-        {"names": [".alerts-security.alerts-*", "logs-*", ".kibana-event-log-*"], "privileges": ["read"]},
-        {"names": ["lab-forwarder"], "privileges": ["read", "index", "create_index"]}]}}})["encoded"]
+    env[variable] = lab.api("POST", f"{lab.ES}/_security/api_key", {"name": name, "role_descriptors": {name: {"indices": indices}}})["encoded"]
     lab.ENV_FILE.write_text("".join(f"{k}={v}\n" for k, v in env.items()), encoding="utf-8")
+
+
+def forwarder_key() -> None:
+    api_key("FORWARDER_API_KEY", "lab-forwarder", [
+        {"names": [".alerts-security.alerts-*", "logs-*", ".kibana-event-log-*"], "privileges": ["read"]},
+        {"names": ["lab-forwarder"], "privileges": ["read", "index", "create_index"]}])
 
 
 def action_of(rule_id: str) -> str:
@@ -122,15 +129,17 @@ def tune_agent() -> None:
 
 def install_webapp() -> None:
     """JDK 이미지에서 컴파일하고 작은 JRE 와 함께 VM 에 넣는다. VM 에 Java 를 설치하지 않아도 된다."""
-    if ssh("test -x /opt/lab-web/jre/bin/java && echo yes", check=False) != "yes":
+    source = (ROOT / "infra/elastic/webapp/lab/VulnApp.java").read_bytes()
+    stamp = hashlib.sha256(source + MODULES.encode()).hexdigest()[:16]
+    if ssh("cat /opt/lab-web/version", check=False) != stamp:
         src = f"{ROOT / 'infra/elastic/webapp'}:/src:ro"
         build = ("mkdir -p /o/classes && javac -d /o/classes $(find /src -name '*.java')"
                  " && jar --create --file /o/app.jar --main-class lab.VulnApp -C /o/classes ."
-                 " && jlink --add-modules java.base,jdk.httpserver --strip-debug --output /o/jre && tar -C /o -czf - app.jar jre")
+                 f" && jlink --add-modules {MODULES} --strip-debug --output /o/jre && tar -C /o -czf - app.jar jre")
         tar = subprocess.run(["docker", "run", "--rm", "-v", src, "--entrypoint", "sh", "eclipse-temurin:21-jdk", "-c", build],
                              capture_output=True, check=True).stdout
         subprocess.run([*VM_COMPOSE, "exec", "-T", "vm", *SSH, "-l", "appuser", "127.0.0.1",
-                        "sudo mkdir -p /opt/lab-web && sudo tar -xzf - -C /opt/lab-web"], input=tar, capture_output=True, check=True)
+                        f"sudo mkdir -p /opt/lab-web && sudo rm -rf /opt/lab-web/jre && sudo tar -xzf - -C /opt/lab-web && echo {stamp} | sudo tee /opt/lab-web/version"], input=tar, capture_output=True, check=True)
     args = {"jar": "-jar /opt/lab-web/app.jar", "loader": "-cp /opt/lab-web/app.jar org.springframework.boot.loader.launch.JarLauncher"}
     root("\n".join(
         f"printf '[Service]\\nUser=www-data\\nExecStart=/opt/lab-web/jre/bin/java -Xmx32m -Dport={port} {args[k]}\\n'"
@@ -155,7 +164,7 @@ def up() -> None:
     fix_state_index()
     ssh_source_ip()
     lab.together([(apply_rules,), (install_webapp,), (tune_agent,)])
-    run([*COMPOSE, "up", "-d", "forwarder", "upstream"])
+    run([*COMPOSE, "up", "-d", "--force-recreate", "forwarder", "upstream"])  # 코드를 고쳐도 컨테이너는 그대로라 새로 띄워야 반영된다
     mode("ok")
     lab.wait("전달 프로그램 (생존 신호)", 60, lambda: any(x["type"] == "heartbeat" for x in received()))
 

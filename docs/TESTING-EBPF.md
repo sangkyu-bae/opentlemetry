@@ -30,6 +30,10 @@ docker compose -f infra/docker-compose.yml restart grafana
 python -I scripts/ebpf_lab.py vm-up
 ```
 
+PC를 재부팅한 뒤 VM이 `/dev/kvm`이 없다며 뜨지 않으면, WSL의 Ubuntu를 한 번 켜세요(`wsl -d Ubuntu`). KVM 모듈이 그때 올라왔습니다. 그다음 `vm-up`을 다시 실행하면 바뀐 주소도 함께 고쳐집니다.
+
+PC가 절전했다 깨면 VM 시계가 그만큼 늦습니다. 로그가 과거 시각으로 적혀서 최근 구간에 보이지 않습니다. VM 안에서 `sudo date -u -s "2026-12-30 01:43:00"`처럼 지금 UTC 시각을 넣으면 됩니다.
+
 `VM 준비 완료`가 나오면 대시보드를 엽니다. 최근 15분을 5초마다 새로 읽는 주소입니다.
 
 **http://localhost:3000/d/ssh-session?from=now-15m&to=now&refresh=5s**

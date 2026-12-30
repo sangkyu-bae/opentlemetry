@@ -35,7 +35,7 @@ async function draw(){
     // 접근 로그를 늦게 찾으면 같은 알림의 IP 가 나중에 온다 (실험 015)
     const byId=new Map(alerts.map(x=>[x.id,x]));
     for(const x of all) if(x.type==="web"&&byId.has(x.alert_id)) Object.assign(byId.get(x.alert_id),{web:x.web,action:x.action,block_ip:x.block_ip});
-    const from=x=>x.source_ip||(!x.web||!x.web.ips.length?null:x.web.how==="command"?"추정 "+x.web.ips.join(", "):"후보 "+x.web.ips.length+"개: "+x.web.ips.slice(0,3).join(", "));
+    const from=x=>x.source_ip||(!x.web||!x.web.ips.length?null:x.web.confirmed?"확인됨 "+x.web.ips[0]:x.web.how==="app"?"확인 안 됨 "+x.web.ips.join(", "):x.web.how==="command"?"추정 "+x.web.ips.join(", "):"후보 "+x.web.ips.length+"개: "+x.web.ips.slice(0,3).join(", "));
     document.getElementById("n").textContent=alerts.length+"건";
     const name={block:"차단",review:"확인",log:"기록"}, count=a=>alerts.filter(x=>x.action===a).length, ips=[...new Set(alerts.map(x=>x.block_ip).filter(Boolean))];
     document.getElementById("sum").textContent="차단 "+count("block")+"건 · 확인 "+count("review")+"건 · 기록 "+count("log")+"건 · 차단을 요청받은 IP "+ips.length+"개"+(ips.length?": "+ips.slice(-10).join(", "):"")+" (시험용이라 실제로 막지는 않음)";
