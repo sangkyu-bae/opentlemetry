@@ -3,7 +3,7 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled), 005(노이즈 줄이기), 008(Loki와 Elastic 비교), 009(eBPF 서버 감시), 010(SSH 접속 추적), 011(SSH 알림), 012(Elastic 룰로 탐지해서 윗단에 넘기기), 013(빠진 탐지 룰 채우기), 014(알림을 차단, 확인, 기록으로 나누기) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
+> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled), 005(노이즈 줄이기), 008(Loki와 Elastic 비교), 009(eBPF 서버 감시), 010(SSH 접속 추적), 011(SSH 알림), 012(Elastic 룰로 탐지해서 윗단에 넘기기), 013(빠진 탐지 룰 채우기), 014(알림을 차단, 확인, 기록으로 나누기), 015(웹 공격자의 IP 찾기) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -58,7 +58,7 @@ opentelmetry/
 │   ├── otel-collector/config.yaml
 │   ├── tempo/ prometheus/ loki/ grafana/   # 각 백엔드 설정 + Grafana provisioning
 │   ├── ebpf/                     # 실험 009~011: Tetragon, 정책, VM 이미지, 알림 수신기
-│   ├── elastic/                  # 실험 008, 012~014: Elasticsearch, Kibana, 탐지 룰과 대응 구분(rules.toml), 전달 프로그램(forwarder/) (비밀번호는 .env 에 자동 생성, git 제외)
+│   ├── elastic/                  # 실험 008, 012~015: Elasticsearch, Kibana, 탐지 룰과 대응 구분(rules.toml), 전달 프로그램(forwarder/), 일부러 취약하게 만든 웹 앱(webapp/)과 그 앞의 nginx(proxy/) (비밀번호는 .env 에 자동 생성, git 제외)
 │   ├── otel-collector/data/      # file exporter 출력 (traces/metrics/logs.jsonl, git 제외)
 │   └── agent/                    # opentelemetry-javaagent.jar 다운로드 위치 (git 제외)
 ├── docker/                       # 서비스 공용 Dockerfile, entrypoint (OTEL_MODE 로 모드 전환)
@@ -68,6 +68,7 @@ opentelmetry/
 ├── scripts/ebpf_lab.py           # 실험 009~011: eBPF 이벤트, SSH 접속 로그, 알림 검증 (컨테이너, KVM VM)
 ├── scripts/elastic_lab.py        # 실험 008: 같은 VM 에 Elastic Agent 를 붙여 탐지 결과 비교
 ├── scripts/elastic_forward.py    # 실험 012~014: 룰 적용, 공격, 장애 시험. 윗단까지 도착한 시간과 빠진 알림 확인
+├── scripts/web_attacker.py       # 실험 015: 고객 요청 사이에서 웹 공격자의 IP 를 찾는지 확인
 └── docs/
     └── experiments/              # 실험별 결과 기록 (아래 6절 참고)
 ```
