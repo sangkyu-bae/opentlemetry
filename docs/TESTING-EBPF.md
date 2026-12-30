@@ -14,7 +14,7 @@ VM에 직접 SSH로 접속해서 명령을 치고, 그 내용이 Grafana에 어�
 필요한 것
 - Docker (컨테이너에서 `/dev/kvm`을 쓸 수 있어야 합니다)
 - Python 3
-- 여유 메모리 약 3GB
+- 여유 메모리 약 4GB (VM 이 3GB 를 쓸 수 있다)
 - 첫 실행 때만 다운로드 약 700MB
 
 아래 명령은 모두 프로젝트 폴더에서 **PowerShell**로 실행합니다. Git Bash에서는 `docker compose ... exec` 명령 앞에 `MSYS_NO_PATHCONV=1`을 붙이세요.
@@ -215,7 +215,7 @@ python -I scripts/ebpf_lab.py vm-down    # VM과 SSH 키 삭제
 python -I scripts/ebpf_lab.py vm-up      # 새 VM. 끝내려면 실행하지 않음
 ```
 
-`vm-down`을 해도 이미 모은 로그는 Loki에 남습니다. VM을 내리면 "감시 로그가 끊김" 규칙이 최대 1시간 동안 켜져 있습니다. 실제로 끊긴 것이 맞고, 알림을 받는 컨테이너도 함께 내려가므로 무시하면 됩니다. VM은 메모리를 약 2.5GB 쓰므로 끝나면 내리세요.
+`vm-down`을 해도 이미 모은 로그는 Loki에 남습니다. VM을 내리면 "감시 로그가 끊김" 규칙이 최대 1시간 동안 켜져 있습니다. 실제로 끊긴 것이 맞고, 알림을 받는 컨테이너도 함께 내려가므로 무시하면 됩니다. VM은 메모리를 3GB 넘게 쓸 수 있으므로 끝나면 내리세요.
 
 ---
 

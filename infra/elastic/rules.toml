@@ -73,6 +73,18 @@ process where host.os.type == "linux" and event.type == "start" and event.action
 '''
 
 [[custom]]
+rule_id = "lab-busybox-tools"
+name = "[실험 017] busybox 로 파일을 내보내거나 셸을 연결"
+description = "Alpine 이미지에서는 wget 과 nc 도 프로그램 이름이 busybox 로 기록된다. 이름으로 찾는 기본 룰은 울리지 않는다"
+severity = "high"
+risk_score = 73
+index = ["logs-endpoint.events.process-*"]
+query = '''
+process where host.os.type == "linux" and event.type == "start" and event.action == "exec" and process.name == "busybox"
+  and ((process.args == "wget" and process.args like ("--post-file*", "--body-file*")) or (process.args == "nc" and process.args == "-e"))
+'''
+
+[[custom]]
 rule_id = "lab-authorized-keys"
 name = "[실험 012] authorized_keys 변경"
 description = "기본 룰은 5일 안에 처음 쓴 프로그램일 때만 알린다. 또 Elastic Defend 는 있던 파일에 덧붙이는 것을 기록하지 않아서 FIM 연동의 기록을 본다"

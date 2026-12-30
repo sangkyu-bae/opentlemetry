@@ -81,7 +81,14 @@ def recorded() -> bool:
     return bool(lab.search(APP_LOGS, [{"wildcard": {"app.child.command_line": f"*{mark}*"}}], 1))
 
 
+def need_agent() -> None:
+    """Agent 없이 시험하면 전부 실패로 나와서 코드가 망가진 것처럼 보인다. web_attacker.py up 이 Agent 를 뗀다."""
+    if not recorded():
+        sys.exit("앱이 프로세스 기록을 남기지 않음. 먼저 python -I scripts/request_shell.py up 을 실행하세요")
+
+
 def check() -> int:
+    need_agent()
     mark = f"app{uuid.uuid4().hex[:5]}"
     pool = random.sample([f"11.213.{a}.{b}" for a in range(1, 250) for b in range(2, 250)], 200)
     customers, spare = pool[:web.CUSTOMERS], iter(pool[web.CUSTOMERS:])
@@ -96,11 +103,11 @@ def check() -> int:
     def get(path: str, **more) -> dict:
         return {"method": "GET", "path": path, **more}
 
-    # 셸이 자기 pid($$)에 가짜 IP 를 붙인 기록. 앱이 남긴 진짜 기록과 같은 자리에 들어간다
+    # 셸이 자기 번호($APP_CHILD_ID)에 가짜 IP 를 붙인 기록. 앱이 남긴 진짜 기록과 같은 자리에 들어간다
     forged = json.dumps({"resourceLogs": [{"resource": {"attributes": [{"key": "host.name", "value": {"stringValue": "target-vm"}}]}, "scopeLogs": [{"scope": {"name": "app.process-start"}, "logRecords": [
-        {"timeUnixNano": "TIME", "body": {"stringValue": "forged"}, "attributes": [{"key": "app.child.pid", "value": {"intValue": "PID"}}, {"key": "client.address", "value": {"stringValue": FAKE_IP}},
+        {"timeUnixNano": "TIME", "body": {"stringValue": "forged"}, "attributes": [{"key": "app.child.id", "value": {"stringValue": "CHILD"}}, {"key": "client.address", "value": {"stringValue": FAKE_IP}},
                                                        {"key": "app.request.id", "value": {"stringValue": "fake"}}, {"key": "app.request.ended", "value": {"boolValue": False}}]}]}]}]})
-    forged = forged.replace("TIME", "'$(date +%s%N)'").replace("PID", "'$$'")
+    forged = forged.replace("TIME", "'$(date +%s%N)'").replace("CHILD", "'$APP_CHILD_ID'")
 
     # (설명, 기대, 요청). 기대: exact = 확인된 진짜 IP 하나, none = IP 없음, unsure = IP 가 나오지만 확인 안 됨, victim = 확인된 IP 지만 속은 사람의 것
     cases = {
@@ -123,7 +130,7 @@ def check() -> int:
         "lazy1": ("첫 요청이 시작한 큐: 첫 요청", "unsure", lambda c: post("/lazy-queue", c)),
         "lazy2": ("첫 요청이 시작한 큐: 다음 요청", "unsure", lambda c: post("/lazy-queue", c)),
         "relay": ("뚫린 서버 안에서 IP 를 속여 앱에 다시 요청", "exact", lambda c: post("/run", f"{c}; curl -s -H 'X-Real-IP: {FAKE_IP}' -H 'X-Request-ID: fake' -d '{c}-again' 127.0.0.1:{fwd.WEB['jar']}/run")),
-        "forge": ("셸에서 가짜 기록을 수집기로 보냄", "exact", lambda c: post("/run", f"curl -s -H 'Content-Type: application/json' -d '{forged}' http://otel-gateway:4318/v1/logs; {c}; true $$")),
+        "forge": ("셸에서 가짜 기록을 수집기로 보냄", "exact", lambda c: post("/run", f"curl -s -H 'Content-Type: application/json' -d '{forged}' http://otel-gateway:4318/v1/logs; {c}")),
         "victim": ("남의 브라우저가 공격 주소를 열게 함", "victim", lambda c: get(f"/run?{quote(c)}", headers={"Sec-Fetch-Site": "cross-site"})),
         "legit": ("정상 기능을 쓴 고객", "exact", lambda c: get(f"/ping?host=127.0.0.1&{c.split()[-1]}")),
     }

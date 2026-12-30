@@ -1,0 +1,78 @@
+# 실험 017: k8s 에서 도는 취약한 앱과 그 앞의 nginx. 실험용 VM 안의 k3s 에만 올린다
+# nginx 설정(ConfigMap nginx)과 Collector 주소(ConfigMap otel)는 scripts/container_lab.py 가 만든다
+apiVersion: v1
+kind: Service
+metadata: {name: web-app, namespace: lab}
+spec:
+  clusterIP: 10.43.0.80   # DNS(coredns)를 띄우지 않아서 주소를 정해 둔다
+  selector: {app: web-app}
+  ports: [{port: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-app, namespace: lab}
+spec:
+  selector: {matchLabels: {app: web-app}}
+  template:
+    metadata: {labels: {app: web-app}}
+    spec:
+      # 앱 이미지는 그대로 두고 Agent 만 끼워 넣는다. OpenTelemetry Operator 가 하는 방식과 같다
+      initContainers:
+        - name: otel-agent
+          image: lab/otel-agent:lab
+          imagePullPolicy: Never
+          command: [cp, -r, /otel/., /agent]
+          volumeMounts: [{name: agent, mountPath: /agent}]
+      containers:
+        - name: app
+          image: lab/web-ubuntu:lab
+          imagePullPolicy: Never
+          env:
+            - {name: JAVA_TOOL_OPTIONS, value: "-javaagent:/agent/agent.jar -Xmx128m"}
+            - {name: OTEL_JAVAAGENT_EXTENSIONS, value: /agent/extension.jar}
+            - {name: OTEL_SERVICE_NAME, value: web-k8s}
+            - {name: OTEL_METRICS_EXPORTER, value: none}
+            - {name: OTEL_BLRP_SCHEDULE_DELAY, value: "100"}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, valueFrom: {configMapKeyRef: {name: otel, key: endpoint}}}
+            - {name: POD, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: OTEL_RESOURCE_ATTRIBUTES, value: "k8s.pod.name=$(POD),k8s.namespace.name=$(NAMESPACE)"}
+          volumeMounts: [{name: agent, mountPath: /agent}]
+          readinessProbe: {httpGet: {path: /hello, port: 8080}, periodSeconds: 2, failureThreshold: 60}
+      volumes: [{name: agent, emptyDir: {}}]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: web-nginx, namespace: lab}
+spec:
+  selector: {matchLabels: {app: web-nginx}}
+  template:
+    metadata: {labels: {app: web-nginx}}
+    spec:
+      hostAliases: [{ip: 10.43.0.80, hostnames: [web-app]}]
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          imagePullPolicy: Never
+          ports: [{containerPort: 80, hostPort: 84}]
+          volumeMounts: [{name: conf, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf}]
+      volumes: [{name: conf, configMap: {name: nginx}}]
+---
+# 같은 nginx 를 여는 두 가지 방법. 공격자의 IP 가 남는지 비교한다
+apiVersion: v1
+kind: Service
+metadata: {name: nginx-local, namespace: lab}
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: {app: web-nginx}
+  ports: [{port: 80, nodePort: 30082}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: nginx-cluster, namespace: lab}
+spec:
+  type: NodePort
+  externalTrafficPolicy: Cluster   # 기본값
+  selector: {app: web-nginx}
+  ports: [{port: 80, nodePort: 30083}]

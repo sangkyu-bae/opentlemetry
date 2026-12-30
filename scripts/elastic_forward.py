@@ -114,7 +114,8 @@ def tune_agent() -> None:
         print("FIM 연동", version, "추가", flush=True)
     policy = policies["endpoint"]
     advanced = policy["inputs"][0]["config"]["policy"]["value"]["linux"].setdefault("advanced", {})
-    want = {**advanced, "elasticsearch": {"delay": 1},  # 기본 120초
+    want = {**advanced, "capture_env_vars": "LD_PRELOAD,LD_LIBRARY_PATH,APP_CHILD_ID",  # 앞의 둘은 기본값. 마지막은 앱이 띄운 프로세스를 찾는 번호 (실험 017)
+            "elasticsearch": {"delay": 1},  # 기본 120초
             # 기본은 fork, exec, end 를 문서 하나로 묶는다. 시각이 하나만 남아서 순서를 보는 룰(리버스 셸)이 맞지 않는다
             "events": {"aggregate_process": False, "aggregate_network": False}}
     if advanced == want:
@@ -124,7 +125,7 @@ def tune_agent() -> None:
         **{k: policy[k] for k in ("name", "namespace", "policy_id", "enabled", "version")},
         "package": {k: policy["package"][k] for k in ("name", "title", "version")},
         "inputs": [{k: v for k, v in policy["inputs"][0].items() if k in ("type", "enabled", "streams", "config", "policy_template")}]})
-    print("Elastic Defend: 1초마다 보내기, 이벤트 묶기 끔", flush=True)
+    print("Elastic Defend: 1초마다 보내기, 이벤트 묶기 끔, 앱이 붙인 번호 기록", flush=True)
 
 
 def install_webapp() -> None:
