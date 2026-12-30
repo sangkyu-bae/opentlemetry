@@ -173,11 +173,19 @@ def ssh(command: str, *, check: bool = True, via: str = "vm", host: str = "127.0
     return run([*VM_COMPOSE, "exec", "-T", via, *SSH, "-l", user, host, command], check=check)
 
 
+def collector_address() -> None:
+    """VM 은 docker 의 컨테이너 이름을 찾지 못해서 주소를 적어 둔다. PC 를 재부팅하면 주소가 바뀐다."""
+    cid = run(["docker", "compose", "-f", str(ROOT / "infra/docker-compose.yml"), "ps", "-q", "otel-collector"])
+    ip = run(["docker", "inspect", "-f", '{{(index .NetworkSettings.Networks "otel-lab_default").IPAddress}}', cid])
+    ssh(f"sudo sed -i '/ otel-collector$/d' /etc/hosts; echo '{ip} otel-collector' | sudo tee -a /etc/hosts")
+
+
 def vm_up() -> None:
     run([*VM_COMPOSE, "up", "-d", "--build"])
     begin = time.time()
     while time.time() - begin < 240:
         if ssh("test -f /var/lib/ebpf-lab-ready && echo ready", check=False) == "ready":
+            collector_address()
             print(f"VM 준비 완료 ({time.time() - begin:.0f}초)")
             return
         time.sleep(3)

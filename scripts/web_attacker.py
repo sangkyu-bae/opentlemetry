@@ -65,14 +65,16 @@ def attack(a):
 threads = []
 for a in plan["attacks"]:
     if a["rate"] != rate[0]: rate[0] = a["rate"]; time.sleep(2)
-    threads.append(threading.Thread(target=attack, args=(a,))); threads[-1].start(); time.sleep(random.uniform(0.4, 0.7))
-time.sleep(12)  # 10초 뒤에 실행되는 공격이 나올 때까지 고객 요청을 계속 보낸다
+    threads.append(threading.Thread(target=attack, args=(a,))); threads[-1].start(); time.sleep(a.get("gap", random.uniform(0.4, 0.7)))
+time.sleep(plan["tail"])  # 10초 뒤에 실행되는 공격이 나올 때까지 고객 요청을 계속 보낸다
 stop.set(); [t.join() for t in threads]
 print(json.dumps({"sent": sent, "customers": count[0], "errors": errors[:5], "error_count": len(errors)}))
 '''
 
 
 def up() -> None:
+    # 실험 016 이 앱에 붙인 Agent 를 뗀다. 이 실험은 접근 로그만으로 찾을 수 있는지 본다
+    fwd.root("rm -f /etc/systemd/system/lab-web-jar.service.d/otel.conf; systemctl daemon-reload; systemctl restart lab-web-jar")
     install_nginx()
     install_clock()
     read_access_log()
@@ -163,23 +165,28 @@ def check() -> int:
         if a["path"] == "/run" and a["method"] == "POST":
             a["body"] = f"echo {a['key']}"
 
-    vm, net = run([*VM_COMPOSE, "ps", "-q", "vm"]), f"{ALERT_NET}-ext"
-    run(["docker", "network", "create", "--internal", "--subnet", "11.213.0.0/16", net], check=False)
-    run(["docker", "network", "connect", "--alias", "alert-vm", net, vm], check=False)
     fwd.sync_clock()
     start = time.time()
-    try:
-        out = run(["docker", "run", "--rm", "--init", "-i", "--cap-add", "NET_ADMIN", "--network", net, "python:3.13-alpine", "python", "-c", TRAFFIC,
-                   json.dumps({"target": "alert-vm", "customers": customers, "attacks": attacks})])
-    finally:
-        run(["docker", "network", "disconnect", net, vm], check=False)  # 네트워크는 남겨 두고 다음에 다시 쓴다
-    traffic = json.loads(out.splitlines()[-1])
+    traffic = send(customers, attacks)
     print(f"marker={mark}, 고객 요청 {traffic['customers']}건 (IP {CUSTOMERS}개, 실패 {traffic['error_count']}건 {traffic['errors']})", flush=True)
     time.sleep(15)
     Path(ROOT / "build/experiments").mkdir(parents=True, exist_ok=True)
     got = [x for x in fwd.received(start) if x["type"] in ("alert", "web")]
     (ROOT / "build/experiments/015.json").write_text(json.dumps({"attacks": attacks, "traffic": traffic, "got": got}, ensure_ascii=False), encoding="utf-8")
     return judge(mark, attacks, kinds, traffic, got)
+
+
+def send(customers: list[str], attacks: list[dict], tail: float = 12) -> dict:
+    """시험용 컨테이너에서 고객 요청과 공격을 보낸다. 마지막 공격 뒤에도 tail 초 동안 고객 요청을 계속 보낸다."""
+    vm, net = run([*VM_COMPOSE, "ps", "-q", "vm"]), f"{ALERT_NET}-ext"
+    run(["docker", "network", "create", "--internal", "--subnet", "11.213.0.0/16", net], check=False)
+    run(["docker", "network", "connect", "--alias", "alert-vm", net, vm], check=False)
+    try:
+        out = run(["docker", "run", "--rm", "--init", "-i", "--cap-add", "NET_ADMIN", "--network", net, "python:3.13-alpine", "python", "-c", TRAFFIC,
+                   json.dumps({"target": "alert-vm", "customers": customers, "attacks": attacks, "tail": tail})])
+    finally:
+        run(["docker", "network", "disconnect", net, vm], check=False)  # 네트워크는 남겨 두고 다음에 다시 쓴다
+    return json.loads(out.splitlines()[-1])
 
 
 def judge(mark: str, attacks: list[dict], kinds: dict, traffic: dict, got: list[dict]) -> int:
