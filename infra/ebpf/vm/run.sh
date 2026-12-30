@@ -22,12 +22,13 @@ runcmd:
 CFG
   printf 'instance-id: ebpf-lab\nlocal-hostname: target-vm\n' > meta-data
   cloud-localds seed.img user-data meta-data
-  qemu-img create -q -f qcow2 -b base.img -F qcow2 disk.qcow2 10G
+  qemu-img create -q -f qcow2 -b base.img -F qcow2 disk.qcow2 16G
 fi
-# 22번과 80번(실험 015 의 nginx)은 docker 네트워크 안에만 열린다. 다른 컨테이너에서 접속하면 VM 에 그 컨테이너의 IP 가 그대로 보인다
-exec qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
+# docker 네트워크 안에만 열린다. 22: SSH, 80: nginx(실험 015), 81: Docker, 82~84: k8s(실험 017)
+# 다른 컨테이너에서 접속하면 VM 에 그 컨테이너의 IP 가 그대로 보인다
+exec qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 3072 \
   -display none -monitor none -serial stdio \
   -drive file=disk.qcow2,if=virtio \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
   -drive file=payload.iso,media=cdrom,readonly=on \
-  -netdev user,id=n0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80 -device virtio-net-pci,netdev=n0
+  -netdev user,id=n0,hostfwd=tcp::22-:22,hostfwd=tcp::80-:80,hostfwd=tcp::81-:81,hostfwd=tcp::82-:30082,hostfwd=tcp::83-:30083,hostfwd=tcp::84-:84 -device virtio-net-pci,netdev=n0

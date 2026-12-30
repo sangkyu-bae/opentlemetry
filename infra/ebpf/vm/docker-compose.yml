@@ -9,7 +9,7 @@ services:
       dockerfile: vm/Dockerfile
     image: otel-lab/ebpf-vm
     devices: ["/dev/kvm"]   # privileged 는 필요 없다. BPF 는 VM 의 커널에만 올라간다
-    mem_limit: 3g
+    mem_limit: 4g
     volumes: ["keys:/keys"]
     networks: [lab]
 

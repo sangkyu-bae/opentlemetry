@@ -34,15 +34,15 @@ import http.client, json, random, subprocess, sys, threading, time
 plan = json.loads(sys.argv[1]); target = plan["target"]; stop = threading.Event(); sent = {}; errors = []
 for ip in plan["customers"] + [a["ip"] for a in plan["attacks"]] + [a["victim"] for a in plan["attacks"] if "victim" in a]:
     subprocess.run(["ip", "addr", "add", ip + "/16", "dev", "eth0"], check=False, capture_output=True)
-def request(ip, method, path, body=None, headers={}, timeout=90):
-    c = http.client.HTTPConnection(target, 80, timeout=timeout, source_address=(ip, 0))
+def request(ip, method, path, body=None, headers={}, port=80, timeout=90):
+    c = http.client.HTTPConnection(target, port, timeout=timeout, source_address=(ip, 0))
     try:
         c.request(method, path, body, headers); return c.getresponse().status
     finally:
         c.close()
 def customer(ip):
     try:
-        if request(ip, "GET", f"/hello?ms={random.randint(10, 200)}") != 200: errors.append("customer status")
+        if request(ip, "GET", f"/hello?ms={random.randint(10, 200)}", port=random.choice(plan["ports"])) != 200: errors.append("customer status")
     except Exception as e: errors.append(repr(e)[:80])
 def crowd():
     while not stop.is_set():
@@ -59,7 +59,7 @@ def lured(ip, path):  # 공격자가 심은 링크를 피해자의 브라우저�
 def attack(a):
     if "victim" in a: threading.Thread(target=lured, args=(a["victim"], a["link"])).start(); time.sleep(0.3)
     begin = time.time()
-    try: status = request(a["ip"], a["method"], a["path"], a.get("body"), a.get("headers") or {})
+    try: status = request(a["ip"], a["method"], a["path"], a.get("body"), a.get("headers") or {}, a.get("port", 80))
     except Exception as e: status = repr(e)[:80]
     sent[a["key"]] = {"status": status, "took": round(time.time() - begin, 2)}
 threads = []
@@ -78,6 +78,7 @@ def up() -> None:
     install_nginx()
     install_clock()
     read_access_log()
+    lab.wait("접근 로그", 120, lambda: ssh("curl -fsS 127.0.0.1/hello && echo ok") == "ok" and bool(lab.search("logs-lab.web_access-*", [], 1)))
 
 
 def install_nginx() -> None:
@@ -122,18 +123,18 @@ systemctl daemon-reload; systemctl restart lab-clock.timer""")
     lab.wait("시계 비교", 40, lambda: bool(lab.search("logs-endpoint.events.process-*", [{"term": {"process.args": "lab-clock"}}, {"term": {"process.name": "true"}}], 1)))
 
 
-def read_access_log() -> None:
+def read_access_log(name: str = "web-access", path: str = LOG, before: str = "", processors: str = "") -> None:
     url = f"{lab.KIBANA}/api/fleet/package_policies"
-    if any(x["name"] == "web-access" for x in lab.api("GET", f"{url}?perPage=100")["items"]):
+    old = next((x for x in lab.api("GET", f"{url}?perPage=100")["items"] if x["name"] == name), None)
+    if old and old["inputs"][0]["streams"][0]["vars"]["paths"]["value"] == [path]:
         return
     version = lab.api("GET", f"{lab.KIBANA}/api/fleet/epm/packages/filestream")["item"]["version"]
-    lab.api("POST", url, {"name": "web-access", "policy_ids": [lab.POLICY], "package": {"name": "filestream", "version": version}, "inputs": {
+    lab.api("PUT" if old else "POST", f"{url}/{old['id']}" if old else url, {"name": name, "policy_ids": [lab.POLICY], "package": {"name": "filestream", "version": version}, "inputs": {
         "filestream-filestream": {"enabled": True, "streams": {"filestream.filestream": {"enabled": True, "vars": {
-            "paths": [LOG], "data_stream.dataset": "lab.web_access", "parsers": "- ndjson:\n    target: \"\"\n    overwrite_keys: true\n",
+            "paths": [path], "data_stream.dataset": "lab.web_access", "parsers": before + "- ndjson:\n    target: \"\"\n    overwrite_keys: true\n", "processors": processors,
             # 기본값은 파일이 1024바이트가 될 때까지 읽지 않고, 새 줄이 없으면 10초까지 쉰다. 둘 다 실시간에 맞지 않는다
             "fingerprint": False, "file_identity_native": True, "backoff_init": "1s", "backoff_max": "1s"}}}}}})
-    print("접근 로그 연동 filestream", version, "추가", flush=True)
-    lab.wait("접근 로그", 120, lambda: ssh("curl -fsS 127.0.0.1/hello && echo ok") == "ok" and bool(lab.search("logs-lab.web_access-*", [], 1)))
+    print("접근 로그 연동", name, "추가", flush=True)
 
 
 def check() -> int:
@@ -176,14 +177,14 @@ def check() -> int:
     return judge(mark, attacks, kinds, traffic, got)
 
 
-def send(customers: list[str], attacks: list[dict], tail: float = 12) -> dict:
+def send(customers: list[str], attacks: list[dict], tail: float = 12, ports: tuple = (80,)) -> dict:
     """시험용 컨테이너에서 고객 요청과 공격을 보낸다. 마지막 공격 뒤에도 tail 초 동안 고객 요청을 계속 보낸다."""
     vm, net = run([*VM_COMPOSE, "ps", "-q", "vm"]), f"{ALERT_NET}-ext"
     run(["docker", "network", "create", "--internal", "--subnet", "11.213.0.0/16", net], check=False)
     run(["docker", "network", "connect", "--alias", "alert-vm", net, vm], check=False)
     try:
         out = run(["docker", "run", "--rm", "--init", "-i", "--cap-add", "NET_ADMIN", "--network", net, "python:3.13-alpine", "python", "-c", TRAFFIC,
-                   json.dumps({"target": "alert-vm", "customers": customers, "attacks": attacks, "tail": tail})])
+                   json.dumps({"target": "alert-vm", "customers": customers, "attacks": attacks, "tail": tail, "ports": ports})])
     finally:
         run(["docker", "network", "disconnect", net, vm], check=False)  # 네트워크는 남겨 두고 다음에 다시 쓴다
     return json.loads(out.splitlines()[-1])
