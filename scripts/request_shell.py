@@ -77,8 +77,11 @@ def app_ready() -> None:
 def recorded() -> bool:
     mark = uuid.uuid4().hex[:8]
     ssh(f"curl -fsS -d 'true {mark}' 127.0.0.1/run")
-    time.sleep(2)
-    return bool(lab.search(APP_LOGS, [{"wildcard": {"app.child.command_line": f"*{mark}*"}}], 1))
+    for _ in range(10):  # PC 가 바쁘면 기록이 몇 초 늦게 들어온다
+        time.sleep(1.5)
+        if lab.search(APP_LOGS, [{"wildcard": {"app.child.command_line": f"*{mark}*"}}], 1):
+            return True
+    return False
 
 
 def need_agent() -> None:

@@ -59,7 +59,7 @@ def lured(ip, path):  # 공격자가 심은 링크를 피해자의 브라우저�
 def attack(a):
     if "victim" in a: threading.Thread(target=lured, args=(a["victim"], a["link"])).start(); time.sleep(0.3)
     begin = time.time()
-    try: status = request(a["ip"], a["method"], a["path"], a.get("body"), a.get("headers") or {}, a.get("port", 80))
+    try: status = request(a["ip"], a["method"], a["path"], a["body"].encode() if a.get("body") else None, a.get("headers") or {}, a.get("port", 80))
     except Exception as e: status = repr(e)[:80]
     sent[a["key"]] = {"status": status, "took": round(time.time() - begin, 2)}
 threads = []

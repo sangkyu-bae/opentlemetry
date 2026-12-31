@@ -2,6 +2,21 @@ name: otel-lab-elastic
 
 # 실험 008: Loki + Grafana 와 비교할 Elastic Security. 비밀번호는 elastic-up 이 .env 에 만든다 (git 제외)
 # 기동/검증/종료: python -I scripts/elastic_lab.py up | check | down
+x-forwarder: &forwarder
+  build: ./forwarder
+  image: otel-lab/forwarder
+  command: ["python", "-u", "/app/forward.py"]
+  volumes: ["./forwarder:/app:ro"]
+  mem_limit: 128m
+  restart: on-failure
+  networks: [lab]
+
+x-forwarder-env: &forwarder-env
+  ES_URL: http://elasticsearch:9200
+  ES_API_KEY: ${FORWARDER_API_KEY:-}   # 알림과 로그 읽기, 전달 위치 저장만 할 수 있는 키
+  # 이 대역은 자동 차단하지 않는다. 로드밸런서나 옆 서버를 막으면 서비스가 끊긴다. 사무실의 공인 IP 도 여기에 더한다
+  NEVER_BLOCK: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,::1/128,fc00::/7,fe80::/10
+
 services:
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:9.5.9
@@ -31,19 +46,56 @@ services:
 
   # 실험 012: 알림을 읽어서 윗단으로 보낸다. python -I scripts/elastic_forward.py up 으로 띄운다
   forwarder:
+    <<: *forwarder
     profiles: [forward]
-    image: python:3.13-alpine
-    command: ["python", "-u", "/app/forward.py"]
+    environment: {<<: *forwarder-env, TARGET_URL: "http://upstream:8099/alerts"}
+
+  # 실험 018: 같은 알림을 다른 방법으로도 보낸다. 윗단마다 하나씩 띄우고 STATE_ID 를 다르게 준다
+  # 기동: python -I scripts/delivery_lab.py up. 쓸 수 있는 설정은 forwarder/deliver.py 위쪽에 있다
+  forwarder-kafka:
+    <<: *forwarder
+    profiles: [formats]
+    environment: {<<: *forwarder-env, STATE_ID: kafka, TARGET_URL: "kafka://alert-kafka:9092/security-alerts"}
+  forwarder-tcp:
+    <<: *forwarder
+    profiles: [formats]
+    environment: {<<: *forwarder-env, STATE_ID: tcp, TARGET_URL: "syslog+tcp://syslog:514"}
+  forwarder-tls:
+    <<: *forwarder
+    profiles: [formats]
+    volumes: ["./forwarder:/app:ro", "certs:/certs:ro"]
+    environment: {<<: *forwarder-env, STATE_ID: tls, TARGET_URL: "syslog+tls://syslog:6514", TARGET_FORMAT: cef, TARGET_CA: /certs/ca.crt, TARGET_CERT: /certs/client.crt, TARGET_KEY: /certs/client.key}
+  forwarder-udp:
+    <<: *forwarder
+    profiles: [formats]
+    networks: [lab, delivery]
+    # 이름으로 적으면 컨테이너를 껐을 때 이름을 찾지 못해서 실패로 안다. 실제 서버처럼 바뀌지 않는 주소로 적는다
+    environment: {<<: *forwarder-env, STATE_ID: udp, TARGET_URL: "syslog+udp://172.31.118.2:514", TARGET_FORMAT: cef}
+
+  # 시험용으로 받는 쪽. 죽였다 살려야 해서 서비스들이 쓰는 Kafka 와 따로 띄운다
+  alert-kafka:
+    profiles: [formats]
+    image: apache/kafka:4.3.2
     environment:
-      ES_URL: http://elasticsearch:9200
-      ES_API_KEY: ${FORWARDER_API_KEY:-}   # 알림과 로그 읽기, 전달 위치 저장만 할 수 있는 키
-      TARGET_URL: http://upstream:8099/alerts
-      # 이 대역은 자동 차단하지 않는다. 로드밸런서나 옆 서버를 막으면 서비스가 끊긴다. 사무실의 공인 IP 도 여기에 더한다
-      NEVER_BLOCK: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,::1/128,fc00::/7,fe80::/10
-    volumes: ["./forwarder:/app:ro"]
-    mem_limit: 128m
-    restart: on-failure
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://alert-kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx256m
+      KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE: 16777216   # 기본 128MB. 작은 힙에서는 뜨지 못한다
+    mem_limit: 512m
     networks: [lab]
+  syslog:
+    profiles: [formats]
+    build: ./forwarder/rsyslog
+    image: otel-lab/rsyslog
+    volumes: ["certs:/certs"]
+    mem_limit: 64m
+    networks: {lab: {}, delivery: {ipv4_address: 172.31.118.2}}
 
   # 실험 016: 웹 앱이 프로세스를 띄운 기록을 받는다. python -I scripts/request_shell.py up 으로 띄운다
   otel-gateway:
@@ -69,8 +121,11 @@ services:
 
 volumes:
   data:
+  certs:
 
 networks:
   lab:
     name: otel-lab_default
     external: true
+  delivery:  # 껐다 켜도 받는 쪽의 주소가 그대로여야 한다
+    ipam: {config: [{subnet: 172.31.118.0/24}]}
