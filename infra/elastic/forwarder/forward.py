@@ -1,8 +1,8 @@
-"""Elastic Security 알림을 읽어서 윗단으로 보낸다 (stdlib only, 실험 012).
+"""Elastic Security 알림을 읽어서 윗단으로 보낸다 (실험 012). 보내는 방법과 형식은 deliver.py 에 있다 (실험 018).
 
 무료 라이선스에서는 Kibana 가 webhook 을 보내지 못해서 만들었다.
 - 보낸 것이 확인된 알림만 "보냄"으로 적는다. 그래서 빠지지는 않지만, 응답을 못 받으면 같은 알림을 다시 보낸다.
-  받는 쪽은 id(= Idempotency-Key 헤더)로 중복을 걸러야 한다.
+  받는 쪽은 id 로 중복을 걸러야 한다.
 - 어디까지 보냈는지는 Elasticsearch 에 적어 둔다. 다시 떠도 이어서 보낸다.
 - 조용한 것과 고장 난 것을 구분하도록 10초마다 생존 신호를 보낸다.
 """
@@ -18,11 +18,13 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, unquote_plus
 
-ES, KEY, TARGET = os.environ["ES_URL"], os.environ["ES_API_KEY"], os.environ["TARGET_URL"]
+from deliver import TARGET, Rejected, deliver
+
+ES, KEY = os.environ["ES_URL"], os.environ["ES_API_KEY"]
 NEVER_BLOCK = [ipaddress.ip_network(x.strip()) for x in os.environ["NEVER_BLOCK"].split(",")]  # 없거나 틀리면 뜨지 않는다
 TAGS = "kibana.alert.rule.tags"
 ALERTS, INDEX = ".alerts-security.alerts-default", "lab-forwarder"
-STATE = f"{INDEX}/_doc/state"
+STATE = f"{INDEX}/_doc/{os.environ.get('STATE_ID', 'state')}"  # 윗단이 여러 곳이면 하나씩 따로 띄우고 이 값을 다르게 준다
 ERRORS = (OSError, ValueError, http.client.HTTPException)  # URLError, HTTPError, 시간 초과는 모두 OSError 다
 POLL_SEC, HEARTBEAT_SEC, MAX_BACKOFF_SEC = 1, 10, 10
 OVERLAP = timedelta(minutes=2)            # 알림 시각보다 늦게 검색되는 알림이 있어서, 이미 본 구간을 겹쳐 읽는다
@@ -240,10 +242,6 @@ def decide(tags: list[str], ips: list[str]) -> dict:
     return {"action": "block", "block_ip": str(ip), "action_note": None}
 
 
-def deliver(body: dict) -> None:
-    call("POST", TARGET, body, {"Idempotency-Key": body["id"]})
-
-
 def reason(e: Exception) -> str:
     return f"{e} {e.read()[:300].decode(errors='replace')}" if isinstance(e, urllib.error.HTTPError) else str(e)[:200]
 
@@ -262,11 +260,8 @@ def save(state: dict) -> None:
 def send(body: dict) -> None:
     try:
         deliver(body)
-    except urllib.error.HTTPError as e:
-        if e.code >= 500 or e.code in (408, 429):
-            raise
-        # 다시 보내도 같은 답이 온다. 여기서 멈추면 뒤의 알림이 모두 막히므로 기록하고 넘어간다
-        log("거절당해서 버림", e.code, body["id"], body["rule"])
+    except Rejected as e:  # 여기서 멈추면 뒤의 알림이 모두 막힌다. 기록하고 넘어간다
+        log("거절당해서 버림", e, body["id"], body["rule"])
 
 
 def follow_up(state: dict) -> None:
