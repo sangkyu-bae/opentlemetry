@@ -176,5 +176,5 @@ python -I scripts/delivery_lab.py down
 - 받는 쪽 서버와 전달 프로그램이 메모리를 약 0.4GB 더 쓴다. 메모리가 모자란 PC에서는 VM까지 함께 느려져서 시험이 실패한다.
 - 무작위 글자 5,500건과 인증서 거절 600건은 한 번만 한 확인이라 스크립트를 저장소에 넣지 않았다. `check`는 정해 둔 명령 4개와 인증서 3가지만 확인한다.
 - 실제 SIEM이나 방화벽 제품에는 보내 보지 않았다. rsyslog와 Kafka로만 확인했다.
-- HTTPS(인증서, `TARGET_AUTH`)와 Kafka의 SASL, TLS 접속은 설정을 넘기게만 해 두었고 확인하지 않았다(미검증). HTTP와 인증 없는 Kafka로만 시험했다.
+- 이 실험은 HTTP와 인증 없는 Kafka로만 했다. HTTPS와 Kafka의 인증 접속은 [019](019-delivery-auth.md)에서 확인했고, 지금 `delivery_lab.py`는 인증을 켠 Kafka와 HTTPS로 돈다.
 - Kafka 브로커 한 대로 시험했다. 여러 대일 때의 복제는 미검증이다.

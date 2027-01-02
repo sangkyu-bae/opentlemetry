@@ -1,0 +1,35 @@
+# 실험 019: 인증을 요구하는 윗단. 보내는 쪽의 인증서와 토큰을 확인하고 upstream-auth 로 넘긴다
+# 시험 스크립트가 /tmp 에 파일을 만들어서 인증이 풀린 상태를 흉내 낸다
+map $http_authorization $token_ok { default 0; "Bearer ${UPSTREAM_TOKEN}" 1; }
+map $http_authorization $has_token { default yes; "" no; }
+log_format short '$server_port $request_method $uri status=$status token=$has_token';   # 토큰 자체는 적지 않는다
+access_log /dev/stdout short;
+ssl_certificate /certs/server.crt;
+ssl_certificate_key /certs/server.key;
+resolver 127.0.0.11 valid=2s;   # upstream-auth 를 껐다 켜면 주소가 바뀐다
+
+server {
+  listen 8443 ssl;
+  ssl_client_certificate /certs/ca.crt;
+  ssl_verify_client on;
+  client_max_body_size 64k;
+  location / {
+    if (-f /tmp/login) { return 302 https://$host:8445/login; }
+    if (-f /tmp/revoked) { return 403; }
+    if ($token_ok = 0) { return 401; }
+    set $back http://upstream-auth:8099;
+    proxy_pass $back;
+  }
+}
+# 인증서가 만료된 서버. 접속하는 쪽이 확인하지 않으면 무엇이든 받는다
+server {
+  listen 8444 ssl;
+  ssl_certificate /certs/server-expired.crt;
+  ssl_certificate_key /certs/server-expired.key;
+  location / { return 200; }
+}
+# 다른 서버에 있는 로그인 화면
+server {
+  listen 8445 ssl;
+  location / { return 200 "login"; }
+}
