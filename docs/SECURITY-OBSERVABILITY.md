@@ -1,11 +1,11 @@
 # 보안 관측 (Security Observability) 계획
 
 - 작성일: 2026-12-25
-- 상태: 실험 009(eBPF 서버 감시), 010(SSH 접속 추적) 완료. 나머지는 계획 단계
+- 상태: 실험 008~020 완료. 006은 설계 초안, 007은 시작 전 (3절 표 참고)
 
 실험 001~005에서는 "trace가 이어지는가"를 확인했다. 다음 단계에서는 **같은 OTel 수집 계층으로 보안 이벤트까지 믿고 다룰 수 있는가**를 확인한다.
 이 문서는 방향, 실험 후보, 정해야 할 것을 모아 두는 곳이다. 실험 하나를 시작할 때마다 `docs/experiments/NNN-주제.md`로 옮겨서 진행한다.
-지금까지 만든 것(실험 009, 010)이 무엇인지는 [`EBPF-SSH-TRACKING.md`](EBPF-SSH-TRACKING.md)에 정리했다.
+SSH 접속 추적(실험 009, 010)이 무엇인지는 [`EBPF-SSH-TRACKING.md`](EBPF-SSH-TRACKING.md)에 정리했다.
 
 > 이 저장소는 공개되어 있다. 시나리오는 모두 **가상의 주문 도메인**으로 만들고, 실제 시스템의 구성, 주소, 계정, 사고 내용은 적지 않는다.
 
@@ -22,11 +22,18 @@ flowchart LR
     end
     app & os & kernel --> collector["OTel Collector<br/>수집, 정제, 분기"]
     collector -->|운영| ops["Tempo / Prometheus / Loki"]
-    collector -->|보안| sec["보안 이벤트 저장소<br/>(Loki 또는 Elastic, 미정)"]
+    collector -->|보안| sec["보안 이벤트 저장소<br/>(해킹 탐지는 Elastic)"]
     ops & sec --> view["조회, 탐지, 경보"]
 ```
 
-지금 있는 것은 `애플리케이션 → Collector → 운영` 경로와, 실험용 `eBPF 서버 이벤트(프로세스, 네트워크, 파일)와 SSH 접속 로그 → Collector → Loki` 경로다. 실험용 알림 규칙도 두 개 있다(실험 011). 업무 보안 이벤트와 보안 저장소는 아직 없다.
+위 그림은 처음 세운 목표다. 지금은 이렇게 되어 있다.
+
+| 경로 | 상태 |
+|---|---|
+| 애플리케이션 → Collector → Tempo, Prometheus, Loki | 있음 (실험 001~005) |
+| SSH 로그, eBPF(Tetragon) → Collector → Loki → Grafana | 있음 (실험 009~011) |
+| 서버 이벤트 → Elastic Agent → Elasticsearch → 탐지 룰 → 윗단, 차단 서버 | 있음 (실험 008, 012~020). Collector가 아니라 Elastic Agent가 모은다. 웹 앱이 프로세스를 띄운 기록만 Collector로 들어간다 |
+| 애플리케이션의 업무 보안 이벤트 | 없음 (실험 006) |
 
 ### 왜 자동 계측만으로는 부족한가
 
