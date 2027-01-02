@@ -7,12 +7,13 @@ TARGET_FORMAT     json (기본) | cef
 TARGET_MAX_BYTES  한 건의 최대 길이. 받는 쪽 한도보다 작아야 한다 (기본값은 아래 LIMITS)
 TARGET_AUTH       HTTP 의 Authorization 헤더
 TARGET_CA, TARGET_CERT, TARGET_KEY   HTTPS 와 syslog TLS 의 인증서
-KAFKA_CONF        Kafka 접속 설정. 예: security.protocol=SASL_SSL;sasl.mechanism=SCRAM-SHA-512;sasl.username=...
+KAFKA_CONF        Kafka 접속 설정. 예: security.protocol=SASL_SSL;sasl.mechanism=SCRAM-SHA-512;sasl.username=...;sasl.password=...;ssl.ca.location=...
 SYSLOG_CONFIRM    false 면 상대가 연결을 닫기를 기다리지 않는다. 받는 쪽이 연결을 닫지 않는 제품일 때만 쓴다
 
 deliver() 가 예외 없이 끝나면 받는 쪽이 받은 것이다. UDP 만은 이 약속을 지킬 수 없다.
 """
 import json
+import logging
 import os
 import re
 import socket
@@ -31,6 +32,7 @@ LIMITS = {"syslog+udp": 1400, "syslog+tcp": 8000, "syslog+tls": 8000}
 SYSLOG_LEVEL = {"critical": 2, "high": 3, "medium": 4, "low": 5}
 LOCAL0 = 16
 KEEP = {"type", "id", "alert_id", "rule_id", "action", "block_ip", "time", "event_time"}  # 받는 쪽이 처리하는 데 쓰는 값은 자르지 않는다
+QUIET = logging.Logger("kafka", logging.CRITICAL)  # 같은 오류를 1초에 몇 번씩 찍는다. 이유는 예외에 담는다
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
@@ -124,14 +126,31 @@ def fit(body: dict, limit: int) -> str:
 
 
 # ── 방법 ──
+def tls() -> ssl.SSLContext:
+    """접속할 때마다 파일을 다시 읽는다. 한 번만 읽으면 새 인증서로 바꿔도 다시 띄울 때까지 만료된 것을 쓴다."""
+    context = ssl.create_default_context(cafile=os.environ.get("TARGET_CA") or None)
+    if cert := os.environ.get("TARGET_CERT"):
+        context.load_cert_chain(cert, os.environ.get("TARGET_KEY") or None)
+    return context
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """인증이 풀리면 로그인 화면으로 넘기는 서버가 있다. 따라가면 POST 가 GET 으로 바뀌어 알림은 사라지고, 토큰은 그 서버로 넘어간다."""
+
+    def redirect_request(self, *args: object) -> None:
+        return None
+
+
 def http(body: dict, text: str) -> None:
     headers = {"Content-Type": "application/json" if encode is as_json else "text/plain; charset=utf-8", "Idempotency-Key": body["id"]}
     if auth := os.environ.get("TARGET_AUTH"):
         headers["Authorization"] = auth
+    opener = urllib.request.build_opener(NoRedirect, *([urllib.request.HTTPSHandler(context=tls())] if url.scheme == "https" else []))
     try:
-        urllib.request.urlopen(urllib.request.Request(TARGET, text.encode("utf-8", "replace"), headers), timeout=TIMEOUT_SEC, context=tls if url.scheme == "https" else None).close()
+        opener.open(urllib.request.Request(TARGET, text.encode("utf-8", "replace"), headers), timeout=TIMEOUT_SEC).close()
     except urllib.error.HTTPError as e:
-        why = f"{e.code} {e.read()[:300].decode(errors='replace')}"
+        text = " ".join(re.sub("<[^>]*>", " ", e.read()[:1000].decode(errors="replace")).split())[:200]
+        why = " ".join(x for x in (str(e.code), (e.headers.get("Location") or "").partition("?")[0], text) if x)  # ? 뒤에는 세션 번호 같은 것이 들어 있다
         # 이 알림의 내용이 문제일 때만 건너뛴다. 인증 만료(401)나 주소 오류(404)로 버리면 고칠 때까지의 알림이 모두 사라진다
         raise (Rejected if e.code in (400, 413, 415, 422) else OSError)(why) from e
 
@@ -139,26 +158,39 @@ def http(body: dict, text: str) -> None:
 def kafka_sender() -> Callable[[dict, str], None]:
     from confluent_kafka import KafkaError, KafkaException, Producer  # Kafka 로 보낼 때만 필요하다
 
+    trouble = ""  # 접속하지 못하면 결과에는 "시간 초과"만 남는다. 진짜 이유는 따로 온다
+    producer = None
+
+    def on_error(e: KafkaError) -> None:
+        nonlocal trouble
+        if e.code() != KafkaError._ALL_BROKERS_DOWN:  # 이유 뒤에 늘 따라온다
+            trouble = e.str()
+
     extra = dict(x.split("=", 1) for x in os.environ.get("KAFKA_CONF", "").split(";") if x)
     topic = url.path.strip("/")
     # idempotence 는 acks=all 을 포함한다. 모든 복제본이 받아야 받은 것으로 친다
-    producer = Producer({"bootstrap.servers": url.netloc, "enable.idempotence": True, "message.timeout.ms": TIMEOUT_SEC * 1000, "linger.ms": 0, **extra}, logger=None)
+    conf = {"bootstrap.servers": url.netloc, "enable.idempotence": True, "message.timeout.ms": TIMEOUT_SEC * 1000, "linger.ms": 0, "error_cb": on_error, **extra}
 
     def send(body: dict, text: str) -> None:
+        nonlocal producer, trouble
         done: list = []
         try:
+            mine = producer = producer or Producer(conf, logger=QUIET)
             # 나중에 찾은 IP(type: web)가 원래 알림보다 먼저 읽히지 않게 같은 키를 쓴다
-            producer.produce(topic, text.encode("utf-8", "replace"), key=body.get("alert_id") or body["id"], headers={"id": body["id"], "type": body["type"]},
-                             on_delivery=lambda err, _: done.append(err))
+            mine.produce(topic, text.encode("utf-8", "replace"), key=body.get("alert_id") or body["id"], headers={"id": body["id"], "type": body["type"]},
+                         on_delivery=lambda err, _: done.append(err))
             stop = time.time() + TIMEOUT_SEC * 2
             while not done and time.time() < stop:
-                producer.poll(0.1)
+                mine.poll(0.1)
         except KafkaException as e:
             done.append(e.args[0])
-        if not done:
-            raise TimeoutError("Kafka 응답 없음")
-        if done[0] is not None:
-            raise (Rejected if done[0].code() == KafkaError.MSG_SIZE_TOO_LARGE else OSError)(str(done[0]))
+        if done and done[0] is None:
+            trouble = ""
+            return
+        if done and done[0].code() == KafkaError.MSG_SIZE_TOO_LARGE:
+            raise Rejected(str(done[0]))
+        producer = None  # 다음에는 새로 접속한다. 인증서 파일은 처음 접속할 때만 읽고, 복구할 수 없는 오류가 난 것은 다시 쓸 수 없다
+        raise OSError(f"{done[0].str() if done else '응답 없음'} {trouble}".strip())
 
     return send
 
@@ -174,7 +206,7 @@ def syslog_tcp(body: dict, text: str) -> None:
     s = socket.create_connection((url.hostname, url.port), timeout=TIMEOUT_SEC)
     try:
         if url.scheme == "syslog+tls":
-            s = tls.wrap_socket(s, server_hostname=url.hostname)
+            s = tls().wrap_socket(s, server_hostname=url.hostname)
         s.sendall(f"{len(data)} ".encode() + data)  # 길이를 먼저 적는다. 줄바꿈으로 나누면 명령에 든 줄바꿈이 새 메시지가 된다
         if os.environ.get("SYSLOG_CONFIRM") == "false":
             return
@@ -223,7 +255,4 @@ TARGET = os.environ["TARGET_URL"]
 url = urlsplit(TARGET)
 encode = {"json": as_json, "cef": as_cef}[os.environ.get("TARGET_FORMAT", "json")]
 LIMIT = int(os.environ.get("TARGET_MAX_BYTES") or LIMITS.get(url.scheme, 900_000) - 200 * url.scheme.startswith("syslog"))  # syslog 머리말만큼 뺀다
-tls = ssl.create_default_context(cafile=os.environ.get("TARGET_CA") or None)
-if os.environ.get("TARGET_CERT"):
-    tls.load_cert_chain(os.environ["TARGET_CERT"], os.environ.get("TARGET_KEY") or None)
 transport = {"http": lambda: http, "https": lambda: http, "kafka": kafka_sender, "syslog+tcp": lambda: syslog_tcp, "syslog+tls": lambda: syslog_tcp, "syslog+udp": lambda: syslog_udp}[url.scheme]()

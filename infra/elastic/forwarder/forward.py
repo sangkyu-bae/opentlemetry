@@ -260,7 +260,10 @@ def save(state: dict) -> None:
 def send(body: dict) -> None:
     try:
         deliver(body)
-    except Rejected as e:  # 여기서 멈추면 뒤의 알림이 모두 막힌다. 기록하고 넘어간다
+    except Rejected as e:
+        # nginx 는 인증서가 만료됐을 때도 400 으로 답한다. 생존 신호까지 거절당하면 이 알림의 문제가 아니므로 버리지 않는다 (실험 019)
+        deliver(heartbeat())
+        # 이 알림만 거절당한 것이다. 여기서 멈추면 뒤의 알림이 모두 막힌다. 기록하고 넘어간다
         log("거절당해서 버림", e, body["id"], body["rule"])
 
 

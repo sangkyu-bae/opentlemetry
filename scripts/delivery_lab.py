@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -29,21 +30,30 @@ import web_attacker as web  # noqa: E402
 from ebpf_lab import run  # noqa: E402
 
 COMPOSE = [*lab.COMPOSE, "--profile", "forward", "--profile", "formats"]
-WAYS = {"http": "HTTP (JSON)", "kafka": "Kafka (JSON)", "tcp": "syslog TCP (JSON)", "tls": "syslog TLS (CEF)", "udp": "syslog UDP (CEF)"}
-SENDERS = {"http": "forwarder", **{k: f"forwarder-{k}" for k in ("kafka", "tcp", "tls", "udp")}}
-RECEIVERS = ["upstream", "alert-kafka", "syslog"]
+WAYS = {"http": "HTTP (JSON)", "https": "HTTPS (JSON)", "kafka": "Kafka (JSON)", "tcp": "syslog TCP (JSON)", "tls": "syslog TLS (CEF)", "udp": "syslog UDP (CEF)"}
+SENDERS = {"http": "forwarder", **{k: f"forwarder-{k}" for k in ("https", "kafka", "tcp", "tls", "udp")}}
+RECEIVERS = ["upstream", "upstream-tls", "upstream-auth", "alert-kafka", "syslog"]
+UPSTREAM_AUTH = "http://localhost:8098"  # 인증을 통과한 것만 여기에 쌓인다 (실험 019)
 TOPIC = "security-alerts"
 
 
 def up() -> None:
     run([*COMPOSE, "build", "-q", "forwarder", "syslog"])
-    run([*COMPOSE, "up", "-d", "upstream", "alert-kafka", "syslog"])
+    passwords()
+    run([*COMPOSE, "up", "-d", *RECEIVERS])
     run([*COMPOSE, "up", "-d", "--force-recreate", "forwarder"])
-    lab.wait("Kafka", 60, lambda: python(NEW_TOPIC, check=False).strip() == "ok")
+    lab.wait("Kafka", 90, lambda: python(SETUP_KAFKA, lab.settings()["ALERT_KAFKA_PASSWORD"], check=False).strip() == "ok")
     lab.wait("syslog", 30, lambda: run([*COMPOSE, "exec", "-T", "syslog", "sh", "-c", "netstat -ltn | grep -c -E ':(514|6514) '"], check=False).strip() not in ("", "0", "1"))
     run([*COMPOSE, "up", "-d", "--force-recreate", *[x for x in SENDERS.values() if x != "forwarder"]])
     start = time.time()
     lab.wait("방법별 생존 신호", 60, lambda: all(any(x["type"] == "heartbeat" for x in got) for got in received(start).values()))
+
+
+def passwords() -> None:
+    env = lab.settings()
+    if missing := [k for k in ("UPSTREAM_TOKEN", "ALERT_KAFKA_PASSWORD") if k not in env]:
+        env |= {k: secrets.token_hex(16) for k in missing}
+        lab.ENV_FILE.write_text("".join(f"{k}={v}\n" for k, v in env.items()), encoding="utf-8")
 
 
 def python(code: str, *args: str, service: str = "forwarder", check: bool = True) -> str:
@@ -54,19 +64,34 @@ def python(code: str, *args: str, service: str = "forwarder", check: bool = True
     return "" if r.returncode else r.stdout.decode("utf-8")
 
 
-NEW_TOPIC = f"""
-from confluent_kafka.admin import AdminClient, NewTopic
-admin = AdminClient({{"bootstrap.servers": "alert-kafka:9092"}})
-for f in admin.create_topics([NewTopic("{TOPIC}", 3, 1)], request_timeout=5).values():
-    try: f.result()
-    except Exception as e:
-        if "already exists" not in str(e): raise
+# 관리자 인증서로 접속한다. 전달 프로그램의 계정은 이 토픽에 쓰는 것만 할 수 있다
+ADMIN = """
+from confluent_kafka.admin import *
+from confluent_kafka import *
+import os, sys
+conf = {"bootstrap.servers": "alert-kafka:9094", "security.protocol": "SSL", "ssl.ca.location": "/certs/ca.crt", "ssl.certificate.location": "/certs/admin.crt", "ssl.key.location": "/certs/admin.key"}
+admin = AdminClient(conf)
+def done(futures):
+    for f in futures.values():
+        try: f.result(10)
+        except KafkaException as e:
+            if "already exists" not in str(e): raise
+def password(user, text):
+    done(admin.alter_user_scram_credentials([UserScramCredentialUpsertion(user, ScramCredentialInfo(ScramMechanism.SCRAM_SHA_512, 8192), text.encode())]))
+def rule(name):
+    return AclBinding(ResourceType.TOPIC, "TOPIC", ResourcePatternType.LITERAL, "User:" + name, "*", AclOperation.WRITE, AclPermissionType.ALLOW)
+def allow(name): done(admin.create_acls([rule(name)]))
+def forbid(name): done(admin.delete_acls([AclBindingFilter(ResourceType.TOPIC, "TOPIC", ResourcePatternType.LITERAL, "User:" + name, "*", AclOperation.WRITE, AclPermissionType.ALLOW)]))
+""".replace("TOPIC\"", f"{TOPIC}\"")
+SETUP_KAFKA = ADMIN + f"""
+done(admin.create_topics([NewTopic("{TOPIC}", 3, 1)], request_timeout=5))
+password("forwarder", sys.argv[1])
+allow("forwarder"); allow("CN=client")
 print("ok")
 """
-READ_TOPIC = f"""
-import sys, time
-from confluent_kafka import Consumer, TopicPartition
-c = Consumer({{"bootstrap.servers": "alert-kafka:9092", "group.id": "lab-reader", "enable.auto.commit": False}})
+READ_TOPIC = ADMIN + f"""
+import time
+c = Consumer({{**conf, "group.id": "lab-reader", "enable.auto.commit": False}})
 parts = [TopicPartition("{TOPIC}", p, int(float(sys.argv[1]) * 1000)) for p in range(3)]
 starts = [p for p in c.offsets_for_times(parts, timeout=10) if p.offset >= 0]
 ends = {{p.partition: c.get_watermark_offsets(p, timeout=10)[1] for p in starts}}
@@ -137,11 +162,11 @@ def received(since: float) -> dict[str, list[dict]]:
             at, _, value = line.partition("\t")
             add("kafka", int(at) / 1000, value)
 
-    def http() -> None:
-        for x in fwd.received(since):
-            add("http", x["at"], json.dumps(x, ensure_ascii=False))
+    def http(way: str, url: str) -> None:
+        for x in fwd.received(since, url):
+            add(way, x["at"], json.dumps(x, ensure_ascii=False))
 
-    lab.together([(syslog,), (topic,), (http,)])
+    lab.together([(syslog,), (topic,), (http, "http", fwd.UPSTREAM), (http, "https", UPSTREAM_AUTH)])
     return out
 
 
@@ -262,7 +287,7 @@ def stream(count: int = 600, rate: int = 20, stop_at: float = 8, frozen: float =
         ids = [x["id"] for x in got["tcp" if way == "plain" else way] if (x["id"] or "").startswith(f"{mark}-{way}-")]
         lost[way] = count - len(set(ids))
         print(f"| {title} | {lost[way]}건 | {len(ids) - len(set(ids))}건 | {sent[way]['retries']}번 | {sent[way]['worst']}초 |")
-    return 1 if any(lost[w] for w in ("http", "kafka", "tcp", "tls")) else 0
+    return 1 if any(lost[w] for w in WAYS if w != "udp") else 0
 
 
 NAIVE = """
@@ -352,7 +377,7 @@ def outage() -> int:
 
 
 def down() -> None:
-    run([*COMPOSE, "rm", "-sf", *[x for x in SENDERS.values() if x != "forwarder"], "alert-kafka", "syslog"])
+    run([*COMPOSE, "rm", "-sf", *[x for x in SENDERS.values() if x != "forwarder"], *[x for x in RECEIVERS if x != "upstream"], "certs"])
     print("방법별 전달 프로그램과 받는 쪽을 내림. HTTP 는 그대로 둠")
 
 

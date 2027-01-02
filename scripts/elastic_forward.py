@@ -180,8 +180,8 @@ def mode(name: str) -> None:
     lab.wait("윗단", 20, lambda: urllib.request.urlopen(urllib.request.Request(f"{UPSTREAM}/mode/{name}", method="PUT"), timeout=3).close() is None)
 
 
-def received(since: float = 0) -> list[dict]:
-    with urllib.request.urlopen(f"{UPSTREAM}/received?since={since}", timeout=20) as r:
+def received(since: float = 0, url: str = UPSTREAM) -> list[dict]:
+    with urllib.request.urlopen(f"{url}/received?since={since}", timeout=20) as r:
         return json.loads(r.read())
 
 
