@@ -3,7 +3,7 @@
 Spring Boot 애플리케이션에서 OpenTelemetry(OTel)가 **어떻게 동작하는지 검증**하고, 실무에 적용할 **관측성(Observability) 설계 원칙을 도출**하기 위한 실험용 프로젝트입니다.
 운영 서비스가 아니므로 기능 완성도보다 **"이 설정/코드에서 trace·metric·log가 실제로 어떻게 나오는가"를 재현 가능하게 확인하는 것**이 목적입니다.
 
-> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled), 005(노이즈 줄이기), 008(Loki와 Elastic 비교), 009(eBPF 서버 감시), 010(SSH 접속 추적), 011(SSH 알림), 012(Elastic 룰로 탐지해서 윗단에 넘기기), 013(빠진 탐지 룰 채우기), 014(알림을 차단, 확인, 기록으로 나누기), 015(웹 공격자의 IP 찾기), 016(요청과 셸을 앱 안에서 잇기), 017(VM, 컨테이너, k8s 어디서든 잇기), 018(HTTP, Kafka, syslog로 윗단에 보내기), 019(HTTPS와 Kafka 인증이 실패할 때) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
+> 현재 상태: order/inventory/notification 서비스 + HTTP·JPA·Kafka 경로 + 관측 인프라 구현. 실험 001(계측 모드 비교), 002(Kafka 전파), 003(@Async/가상 스레드), 004(@Scheduled), 005(노이즈 줄이기), 008(Loki와 Elastic 비교), 009(eBPF 서버 감시), 010(SSH 접속 추적), 011(SSH 알림), 012(Elastic 룰로 탐지해서 윗단에 넘기기), 013(빠진 탐지 룰 채우기), 014(알림을 차단, 확인, 기록으로 나누기), 015(웹 공격자의 IP 찾기), 016(요청과 셸을 앱 안에서 잇기), 017(VM, 컨테이너, k8s 어디서든 잇기), 018(HTTP, Kafka, syslog로 윗단에 보내기), 019(HTTPS와 Kafka 인증이 실패할 때), 020(윗단에서 실제로 IP 막기) 완료. ✅ 표시는 실험으로 검증된 내용, 그 외는 설계 의도다.
 
 ---
 
@@ -60,7 +60,7 @@ opentelmetry/
 │   ├── otel-collector/config.yaml
 │   ├── tempo/ prometheus/ loki/ grafana/   # 각 백엔드 설정 + Grafana provisioning
 │   ├── ebpf/                     # 실험 009~011: Tetragon, 정책, VM 이미지, 알림 수신기
-│   ├── elastic/                  # 실험 008, 012~019: Elasticsearch, Kibana, 탐지 룰과 대응 구분(rules.toml), 전달 프로그램(forwarder/), 일부러 취약하게 만든 웹 앱(webapp/)과 그 앞의 nginx(proxy/), 앱의 기록을 받는 Collector(otel/), Docker 와 k8s 배포 파일(containers/) (비밀번호는 .env 에 자동 생성, git 제외)
+│   ├── elastic/                  # 실험 008, 012~020: Elasticsearch, Kibana, 탐지 룰과 대응 구분(rules.toml), 전달 프로그램과 차단 서버(forwarder/), 서버에 까는 차단 프로그램(block-agent/), 막으면 안 되는 IP 목록(never-block/, 실제 IP 는 git 제외), 일부러 취약하게 만든 웹 앱(webapp/)과 그 앞의 nginx(proxy/), 앱의 기록을 받는 Collector(otel/), Docker 와 k8s 배포 파일(containers/) (비밀번호는 .env 에 자동 생성, git 제외)
 │   ├── otel-collector/data/      # file exporter 출력 (traces/metrics/logs.jsonl, git 제외)
 │   └── agent/                    # opentelemetry-javaagent.jar 다운로드 위치 (git 제외)
 ├── docker/                       # 서비스 공용 Dockerfile, entrypoint (OTEL_MODE 로 모드 전환)
@@ -75,6 +75,7 @@ opentelmetry/
 ├── scripts/container_lab.py      # 실험 017: 같은 공격을 VM, Docker, k8s 에 보내서 똑같이 잇는지 확인
 ├── scripts/delivery_lab.py       # 실험 018: 같은 알림을 HTTP, Kafka, syslog 로 보내고 빠지거나 깨지는지 확인
 ├── scripts/delivery_auth.py      # 실험 019: 토큰, 인증서, 비밀번호, 권한을 깨뜨려도 알림이 남아 있는지 확인
+├── scripts/block_lab.py          # 실험 020: 공격자의 IP 를 실제로 막고, 풀고, 되돌리는지 확인. 사람이 막고 푸는 명령도 있다
 └── docs/
     └── experiments/              # 실험별 결과 기록 (아래 6절 참고)
 ```

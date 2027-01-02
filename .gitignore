@@ -31,3 +31,7 @@ infra/**/data/
 # Python
 __pycache__/
 *.pyc
+
+# 막으면 안 되는 실제 IP 목록 (실험 020)
+infra/elastic/never-block/*
+!infra/elastic/never-block/example.txt

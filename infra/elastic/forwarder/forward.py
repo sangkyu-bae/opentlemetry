@@ -19,9 +19,9 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, unquote_plus
 
 from deliver import TARGET, Rejected, deliver
+from neverblock import never_block, protected
 
 ES, KEY = os.environ["ES_URL"], os.environ["ES_API_KEY"]
-NEVER_BLOCK = [ipaddress.ip_network(x.strip()) for x in os.environ["NEVER_BLOCK"].split(",")]  # 없거나 틀리면 뜨지 않는다
 TAGS = "kibana.alert.rule.tags"
 ALERTS, INDEX = ".alerts-security.alerts-default", "lab-forwarder"
 STATE = f"{INDEX}/_doc/{os.environ.get('STATE_ID', 'state')}"  # 윗단이 여러 곳이면 하나씩 따로 띄우고 이 값을 다르게 준다
@@ -237,8 +237,11 @@ def decide(tags: list[str], ips: list[str]) -> dict:
     except ValueError:
         return {**review, "action_note": "IP 를 읽을 수 없음"}
     ip = getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:10.0.0.1 로 적힌 내부 IP 도 걸러낸다
-    if any(ip in net for net in NEVER_BLOCK):
-        return {**review, "action_note": "자동 차단하지 않는 대역"}
+    try:
+        if protected(str(ip), never_block()):
+            return {**review, "action_note": "자동 차단하지 않는 대역"}
+    except (OSError, ValueError, KeyError) as e:  # 사람이 고치는 파일이라 틀릴 수 있다. 막지는 않지만 알림은 계속 보낸다
+        return {**review, "action_note": f"막으면 안 되는 목록을 읽지 못함: {e}"}
     return {"action": "block", "block_ip": str(ip), "action_note": None}
 
 
