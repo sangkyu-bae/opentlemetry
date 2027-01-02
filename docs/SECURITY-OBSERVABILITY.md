@@ -71,6 +71,7 @@ flowchart LR
 | [017](experiments/017-container-k8s.md) | 앱이 VM, Docker, k8s 어디서 돌든 같은 방법으로 이어지는가? | 환경 변수로 넘기는 일회용 번호, Docker, k3s | 완료 (여러 노드, Ingress, 컨테이너 탈출은 남음) |
 | [018](experiments/018-delivery-formats.md) | 윗단이 HTTP, Kafka, syslog 중 무엇으로 받든 알림이 빠지거나 깨지지 않는가? | 보내는 방법과 형식(JSON, CEF), 받았는지 확인하는 방법 | 완료 (실제 SIEM 제품 연결은 남음) |
 | [019](experiments/019-delivery-auth.md) | 윗단의 인증이 실패할 때 알림이 사라지지 않는가? | HTTPS(토큰, 양쪽 인증서), Kafka(SASL_SSL, 권한) | 완료 (실제 윗단 연결은 남음) |
+| [020](experiments/020-block-ip.md) | 윗단이 공격자의 IP를 실제로 막고, 잘못 막으면 되돌릴 수 있는가? | 차단 서버, nftables | 완료 (서버 여러 대, 로드밸런서 뒤는 남음) |
 
 ### 007. 유실과 중복
 - 비교: 메모리 큐(기본) / `file_storage`를 붙인 디스크 큐

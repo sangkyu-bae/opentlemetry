@@ -6,7 +6,7 @@ x-forwarder: &forwarder
   build: ./forwarder
   image: otel-lab/forwarder
   command: ["python", "-u", "/app/forward.py"]
-  volumes: ["./forwarder:/app:ro", "certs:/certs:ro"]
+  volumes: ["./forwarder:/app:ro", "certs:/certs:ro", "./never-block:/never-block:ro"]
   mem_limit: 128m
   restart: on-failure
   networks: [lab]
@@ -14,8 +14,8 @@ x-forwarder: &forwarder
 x-forwarder-env: &forwarder-env
   ES_URL: http://elasticsearch:9200
   ES_API_KEY: ${FORWARDER_API_KEY:-}   # 알림과 로그 읽기, 전달 위치 저장만 할 수 있는 키
-  # 이 대역은 자동 차단하지 않는다. 로드밸런서나 옆 서버를 막으면 서비스가 끊긴다. 사무실의 공인 IP 도 여기에 더한다
-  NEVER_BLOCK: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,::1/128,fc00::/7,fe80::/10
+  # 이 대역은 자동 차단하지 않는다. 로드밸런서나 옆 서버를 막으면 서비스가 끊긴다. 사무실의 공인 IP 는 never-block/ 에 파일로 적는다
+  NEVER_BLOCK: &never-block 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,::1/128,fc00::/7,fe80::/10
 
 services:
   elasticsearch:
@@ -148,6 +148,27 @@ services:
     profiles: [formats]
     ports: ["127.0.0.1:8098:8099"]
 
+  # 실험 020: 차단 요청을 받아 실제로 막는 윗단. python -I scripts/block_lab.py up 으로 띄운다
+  forwarder-block:
+    <<: *forwarder
+    profiles: [block]
+    environment: {<<: *forwarder-env, STATE_ID: block, TARGET_URL: "http://blocker:8097/alerts", TARGET_AUTH: "Bearer ${BLOCK_SEND_TOKEN:-}"}
+  blocker:
+    profiles: [block]
+    image: python:3.13-alpine
+    command: ["python", "-u", "/app/blocker.py"]
+    environment:
+      NEVER_BLOCK: *never-block
+      SEND_TOKEN: ${BLOCK_SEND_TOKEN:-}
+      READ_TOKEN: ${BLOCK_READ_TOKEN:-}
+      ADMIN_TOKEN: ${BLOCK_ADMIN_TOKEN:-}
+      BLOCK_SEC: ${BLOCK_SEC:-3600}
+    volumes: ["./forwarder:/app:ro", "./never-block:/never-block:ro", "blocks:/data"]
+    mem_limit: 64m
+    restart: on-failure
+    ports: ["127.0.0.1:8097:8097"]
+    networks: {lab: {aliases: [blocker.lab]}}   # VM 은 점이 없는 이름을 찾지 못한다
+
   # 실험 016: 웹 앱이 프로세스를 띄운 기록을 받는다. python -I scripts/request_shell.py up 으로 띄운다
   otel-gateway:
     profiles: [app-trace]
@@ -163,6 +184,7 @@ services:
 volumes:
   data:
   certs:
+  blocks:
 
 networks:
   lab:
